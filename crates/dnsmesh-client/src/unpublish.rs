@@ -54,7 +54,7 @@ impl DmpClient {
     ///
     /// The writer is called once per name. Failures don't short-
     /// circuit; we sweep the whole list and report. Mirrors the
-    /// "best-effort cleanup" pattern used elsewhere (consume_prekey
+    /// "best-effort cleanup" pattern used elsewhere (unpublish_prekey
     /// in receive.rs, rotation revocation publish).
     pub async fn unpublish_identity(&self) -> Result<UnpublishReport, ClientError> {
         let mut deletes: Vec<(String, bool)> = Vec::new();

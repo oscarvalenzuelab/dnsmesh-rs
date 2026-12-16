@@ -121,9 +121,9 @@ dnsmesh identity refresh-prekeys
 
 `publish` writes the long-term identity record. `refresh-prekeys`
 writes a pool of one-time X25519 prekeys: senders consume one per
-message and the recipient deletes the matching private key on
-successful decrypt, giving forward secrecy for prekey-consumed
-messages.
+message and the recipient deletes the matching private key on the
+first check more than ten minutes after using it, giving forward
+secrecy for those messages.
 
 Sanity-check that DNS sees what you just wrote:
 

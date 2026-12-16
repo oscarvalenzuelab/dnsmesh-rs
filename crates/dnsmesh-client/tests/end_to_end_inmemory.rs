@@ -1821,7 +1821,7 @@ async fn message_for_a_lost_prekey_costs_no_chunk_lookups() {
 
 /// Senders pick from the published prekeys at random, so two messages waiting
 /// for the same recipient can be encrypted to one prekey. Both must open, and
-/// the prekey must still be gone afterwards.
+/// the prekey must be unpublished afterwards.
 #[tokio::test]
 async fn messages_waiting_on_the_same_prekey_all_open() {
     let store = Arc::new(InMemoryDnsStore::new());
@@ -1865,4 +1865,66 @@ async fn messages_waiting_on_the_same_prekey_all_open() {
     let late = bob.receive_messages().await.unwrap();
     assert_eq!(late.len(), 1);
     assert_eq!(late[0].plaintext, b"late");
+}
+
+/// Accepts records, but never finishes deleting one.
+struct StuckDelete(Arc<InMemoryDnsStore>);
+
+#[async_trait::async_trait]
+impl DnsRecordWriter for StuckDelete {
+    async fn publish_txt_record(
+        &self,
+        name: &str,
+        value: &str,
+        ttl: u32,
+    ) -> Result<bool, dnsmesh_net::NetError> {
+        self.0.publish_txt_record(name, value, ttl).await
+    }
+
+    async fn delete_txt_record(
+        &self,
+        _name: &str,
+        _value: Option<&str>,
+    ) -> Result<bool, dnsmesh_net::NetError> {
+        std::future::pending().await
+    }
+}
+
+/// Unpublishing a used prekey waits on the network, and the user may quit
+/// meanwhile. The message is marked as seen by then, so a first contact must
+/// already be in the intro queue.
+#[tokio::test]
+async fn quitting_while_a_prekey_is_unpublished_keeps_the_intro() {
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-quit", store.clone()).await;
+    let bob = DmpClient::new(DmpClientConfig {
+        username: "bob-quit".to_string(),
+        passphrase: "passphrase-for-bob-quit".to_string(),
+        domain: "mesh.local".to_string(),
+        kdf_salt: Some(salt("bob-quit")),
+        db_path: None,
+        writer: Arc::new(StuckDelete(store.clone())),
+        reader: store.clone(),
+        rotation_chain_enabled: false,
+    })
+    .await
+    .unwrap();
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(1, 3600).await.unwrap();
+    let contact = alice.fetch_identity("bob-quit@mesh.local").await.unwrap();
+    // Bob has a contact, and it is not alice.
+    bob.add_contact(contact.clone()).await.unwrap();
+    alice.add_contact(contact).await.unwrap();
+    alice
+        .send_message("bob-quit@mesh.local", b"hello stranger")
+        .await
+        .unwrap();
+
+    let quit = std::time::Duration::from_secs(1);
+    assert!(tokio::time::timeout(quit, bob.receive_messages())
+        .await
+        .is_err());
+    let waiting = bob.list_intros().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].payload, b"hello stranger");
 }

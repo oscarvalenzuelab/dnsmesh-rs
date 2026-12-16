@@ -101,8 +101,9 @@ dnsmesh identity publish [--ttl <seconds>]
 
 Generate and publish a fresh pool of one-time X25519 prekeys.
 Senders consume one prekey per first message and the matching
-private key is deleted ten minutes after it was first used — that's where the
-forward-secrecy property comes from for prekey-consumed messages.
+private key is deleted by the first `recv` more than ten minutes after
+it was used. That is where the forward secrecy of those messages
+comes from.
 
 ```sh
 dnsmesh identity refresh-prekeys [--count <N>] [--ttl <seconds>]

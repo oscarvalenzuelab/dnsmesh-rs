@@ -128,9 +128,10 @@ impl DmpClient {
     ///
     /// On a successful decrypt the replay cache learns the
     /// `(sender_spk, msg_id)` pair and the prekey it used (if any) is
-    /// retired: unpublished now and deleted from the local store ten
-    /// minutes later. That is the forward-secrecy property: after that, a
-    /// compromise of the long-term key cannot recover this message.
+    /// retired: unpublished now, refused after ten minutes, and deleted from
+    /// the local store by the next receive after that. That is the
+    /// forward-secrecy property: once it is deleted, a compromise of the
+    /// long-term key cannot recover this message.
     pub async fn receive_messages(&self) -> Result<Vec<InboxMessage>, ClientError> {
         self.prekeys.cleanup_expired()?;
         // Pinned-contact set drives the TOFU vs. strict-pin decision.
@@ -171,6 +172,7 @@ impl DmpClient {
         let answers = query_slots(&self.reader, names).await?;
 
         let mut results: Vec<InboxMessage> = Vec::new();
+        let mut unpublished: HashSet<u32> = HashSet::new();
         let now = unix_now();
 
         for (zone, slots) in zones.iter().zip(answers.chunks(SLOT_COUNT as usize)) {
@@ -257,9 +259,7 @@ impl DmpClient {
                         &manifest.msg_id,
                         Some(manifest.exp),
                     )?;
-                    if manifest.prekey_id != NO_PREKEY {
-                        self.retire_prekey(manifest.prekey_id).await;
-                    }
+                    self.retire_prekey(manifest.prekey_id);
                     if quarantine {
                         // Pinned-contacts mode + un-pinned + un-blocked
                         // sender: the message decrypted fine (which
@@ -283,9 +283,15 @@ impl DmpClient {
                             payload: &decoded.plaintext,
                             expires_at: manifest.exp,
                         })?;
-                        continue;
+                    } else {
+                        results.push(decoded);
                     }
-                    results.push(decoded);
+                    // Last, because it waits on the network. The message is
+                    // already marked as seen, so it must be stored before
+                    // anything can interrupt us.
+                    if unpublished.insert(manifest.prekey_id) {
+                        self.unpublish_prekey(manifest.prekey_id).await;
+                    }
                 }
             }
         }
@@ -293,18 +299,26 @@ impl DmpClient {
         Ok(results)
     }
 
-    /// Retire a prekey that opened a message: start its short grace period
-    /// in the local store, then delete the record we published so senders
-    /// stop picking it.
-    ///
-    /// Failures are logged and do not block delivery. A record that could
-    /// not be deleted stays published until its server drops it.
-    pub(crate) async fn retire_prekey(&self, prekey_id: u32) {
+    /// Start the short grace period of a prekey that opened a message.
+    /// A failure is logged and does not block delivery.
+    pub(crate) fn retire_prekey(&self, prekey_id: u32) {
+        if prekey_id == NO_PREKEY {
+            return;
+        }
         if let Err(e) = self.prekeys.retire(prekey_id) {
             tracing::warn!(prekey_id, error = %e, "used prekey could not be retired");
         }
-        // `refresh_prekeys` stores the published bytes. Deleting by value
-        // removes this one record and leaves the rest of the pool.
+    }
+
+    /// Delete the published record of a used prekey so senders stop picking
+    /// it. Failures are logged and do not block delivery. A record that
+    /// could not be deleted stays published until its server drops it.
+    pub(crate) async fn unpublish_prekey(&self, prekey_id: u32) {
+        if prekey_id == NO_PREKEY {
+            return;
+        }
+        // `refresh_prekeys` stores the published bytes. Nodes delete by
+        // value, so this leaves the rest of the pool alone.
         let wire = match self.prekeys.get_wire(prekey_id) {
             Ok(Some(wire)) => wire,
             Ok(None) => return,

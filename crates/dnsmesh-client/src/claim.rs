@@ -292,6 +292,7 @@ impl DmpClient {
 
         let now = unix_now();
         let mut delivered: Vec<InboxMessage> = Vec::new();
+        let mut unpublished: HashSet<u32> = HashSet::new();
 
         for (slot, records) in (0..=MAX_SLOT).zip(answers) {
             for record in &records.unwrap_or_default() {
@@ -360,9 +361,7 @@ impl DmpClient {
                     &manifest.msg_id,
                     Some(manifest.exp),
                 )?;
-                if manifest.prekey_id != dnsmesh_core::manifest::NO_PREKEY {
-                    self.retire_prekey(manifest.prekey_id).await;
-                }
+                self.retire_prekey(manifest.prekey_id);
                 if quarantine {
                     let _ = self.intro_queue.enqueue(NewIntro {
                         sender_spk: &manifest.sender_spk,
@@ -371,9 +370,13 @@ impl DmpClient {
                         payload: &decoded.plaintext,
                         expires_at: manifest.exp,
                     })?;
-                    continue;
+                } else {
+                    delivered.push(decoded);
                 }
-                delivered.push(decoded);
+                // Last, for the same reason as in `receive_messages`.
+                if unpublished.insert(manifest.prekey_id) {
+                    self.unpublish_prekey(manifest.prekey_id).await;
+                }
             }
         }
         Ok(delivered)
