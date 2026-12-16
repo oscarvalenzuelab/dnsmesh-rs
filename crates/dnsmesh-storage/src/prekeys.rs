@@ -379,7 +379,10 @@ mod tests {
         let age = |seconds: u64| {
             s.conn
                 .lock()
-                .execute("UPDATE prekeys SET exp = exp - ?1", params![i64_secs(seconds)])
+                .execute(
+                    "UPDATE prekeys SET exp = exp - ?1",
+                    params![i64_secs(seconds)],
+                )
                 .unwrap()
         };
         assert!(s.retire(used).unwrap());
