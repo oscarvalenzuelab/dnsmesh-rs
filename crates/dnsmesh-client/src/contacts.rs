@@ -61,9 +61,8 @@ fn canonical_zone(zone: &str) -> String {
 }
 
 impl DmpClient {
-    /// Canonical zone of a stored or supplied contact. Empty means our own
-    /// zone, which is what rows written before the zone column existed hold.
-    fn contact_zone(&self, domain: &str) -> String {
+    /// Canonical spelling of `domain`, or of our own zone when it is empty.
+    fn zone_or_own(&self, domain: &str) -> String {
         let zone = canonical_zone(domain);
         if zone.is_empty() {
             canonical_zone(&self.domain)
@@ -72,18 +71,25 @@ impl DmpClient {
         }
     }
 
-    /// Every stored row for `username` in `zone` (already canonical). The
-    /// canonically spelled row comes first; rows holding an older spelling of
-    /// the same zone follow it.
-    fn stored_contacts(
-        &self,
-        username: &str,
-        zone: &str,
-    ) -> Result<Vec<StoredContact>, ClientError> {
-        let mut rows = self.contacts.find_contacts(username)?;
-        rows.retain(|c| self.contact_zone(&c.domain) == zone);
-        rows.sort_by_key(|c| c.domain != zone);
-        Ok(rows)
+    /// Give every stored contact a full, canonically spelled zone.
+    ///
+    /// Rows written by older versions may hold no zone, meaning the zone this
+    /// identity lived in, or any spelling the user typed. Run once when the
+    /// store is opened, so that such a row is tied to the zone it meant and
+    /// does not follow the identity if it later moves to another node.
+    pub(crate) fn canonicalize_stored_contacts(&self) -> Result<(), ClientError> {
+        for row in self.contacts.list_contacts()? {
+            let zone = self.zone_or_own(&row.domain);
+            if zone != row.domain
+                && !self
+                    .contacts
+                    .set_contact_domain(&row.username, &row.domain, &zone)?
+            {
+                // The canonical address is already pinned, and it wins.
+                self.contacts.remove_contact(&row.username, &row.domain)?;
+            }
+        }
+        Ok(())
     }
 
     /// Find the pinned contact a caller means by `recipient`.
@@ -91,38 +97,27 @@ impl DmpClient {
     /// `user@host` names exactly one contact. A bare `user` works while only
     /// one zone has that username, and is refused when several do.
     pub(crate) fn resolve_contact(&self, recipient: &str) -> Result<Contact, ClientError> {
-        let not_found = || ClientError::ContactNotFound {
-            username: recipient.to_string(),
-        };
-        let (username, zone) = if let Some((user, host)) = parse_address(recipient) {
-            let zone = canonical_zone(&host);
-            (user, zone)
+        let stored = if let Some((username, host)) = parse_address(recipient) {
+            self.contacts
+                .get_contact(&username, &canonical_zone(&host))?
         } else {
-            let mut zones: Vec<String> = self
-                .contacts
-                .find_contacts(recipient)?
-                .iter()
-                .map(|c| self.contact_zone(&c.domain))
-                .collect();
-            zones.sort();
-            zones.dedup();
-            if zones.len() > 1 {
+            let mut named = self.contacts.find_contacts(recipient)?;
+            if named.len() > 1 {
                 return Err(ClientError::AmbiguousContact {
                     username: recipient.to_string(),
-                    addresses: zones.iter().map(|z| format!("{recipient}@{z}")).collect(),
+                    addresses: named
+                        .iter()
+                        .map(|c| format!("{}@{}", c.username, c.domain))
+                        .collect(),
                 });
             }
-            (recipient.to_string(), zones.pop().ok_or_else(not_found)?)
+            named.pop()
         };
-        let stored = self
-            .stored_contacts(&username, &zone)?
-            .into_iter()
-            .next()
-            .ok_or_else(not_found)?;
-        Ok(Contact {
-            domain: zone,
-            ..Contact::from_stored(stored)
-        })
+        stored
+            .map(Contact::from_stored)
+            .ok_or_else(|| ClientError::ContactNotFound {
+                username: recipient.to_string(),
+            })
     }
 
     /// Fetch and verify another user's [`IdentityRecord`].
@@ -243,23 +238,12 @@ impl DmpClient {
     // introduced unused_async_trait_impl (Rust 1.98).
     #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn add_contact(&self, mut contact: Contact) -> Result<bool, ClientError> {
-        contact.domain = self.contact_zone(&contact.domain);
-        let existing = self.stored_contacts(&contact.username, &contact.domain)?;
-        if let Some((first, others)) = existing.split_first() {
-            if first.domain != contact.domain {
-                self.contacts.set_contact_domain(
-                    &first.username,
-                    &first.domain,
-                    &contact.domain,
-                )?;
-            }
-            // Left behind, these would keep the old keys trusted.
-            for old in others {
-                self.contacts.remove_contact(&old.username, &old.domain)?;
-            }
-        }
+        contact.domain = self.zone_or_own(&contact.domain);
+        let existing = self
+            .contacts
+            .get_contact(&contact.username, &contact.domain)?;
         self.contacts.add_contact(contact.to_new_contact())?;
-        Ok(existing.is_empty())
+        Ok(existing.is_none())
     }
 
     /// Remove a pinned contact, given as for [`Self::send_message`].
@@ -270,17 +254,11 @@ impl DmpClient {
     // introduced unused_async_trait_impl (Rust 1.98).
     #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn remove_contact(&self, recipient: &str) -> Result<bool, ClientError> {
-        let contact = match self.resolve_contact(recipient) {
-            Ok(contact) => contact,
-            Err(ClientError::ContactNotFound { .. }) => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        // Every spelling goes, or the contact's keys would stay trusted.
-        let mut removed = false;
-        for row in self.stored_contacts(&contact.username, &contact.domain)? {
-            removed |= self.contacts.remove_contact(&row.username, &row.domain)?;
+        match self.resolve_contact(recipient) {
+            Ok(c) => Ok(self.contacts.remove_contact(&c.username, &c.domain)?),
+            Err(ClientError::ContactNotFound { .. }) => Ok(false),
+            Err(e) => Err(e),
         }
-        Ok(removed)
     }
 
     /// List every pinned contact, sorted alphabetically.

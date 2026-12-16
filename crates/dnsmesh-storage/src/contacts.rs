@@ -165,7 +165,8 @@ impl ContactStore {
     ///
     /// Lets a caller bring a legacy row (empty or oddly spelled zone) to its
     /// canonical form instead of leaving two rows for one person. Returns
-    /// `true` if a row was changed.
+    /// `false`, changing nothing, if there is no such row or the new address
+    /// is already taken.
     pub fn set_contact_domain(
         &self,
         username: &str,
@@ -174,7 +175,7 @@ impl ContactStore {
     ) -> Result<bool, StorageError> {
         let conn = self.conn.lock();
         let changed = conn.execute(
-            "UPDATE contacts SET domain = ?3 WHERE username = ?1 AND domain = ?2",
+            "UPDATE OR IGNORE contacts SET domain = ?3 WHERE username = ?1 AND domain = ?2",
             params![username, old_domain, new_domain],
         )?;
         Ok(changed > 0)

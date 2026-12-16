@@ -1552,61 +1552,80 @@ async fn same_username_in_two_zones_reaches_the_right_person() {
     sender.send_message("ana", b"only one now").await.unwrap();
 }
 
-/// Rows from before the zone column hold an empty zone, meaning "my own".
-/// They must keep working by full address and must not turn into a duplicate.
+/// Rows from before the zone column hold an empty zone, meaning the zone the
+/// identity lived in then. Opening the store ties them to it, so they keep
+/// working and do not turn into somebody else if the identity later moves.
 #[tokio::test]
-async fn legacy_contact_without_a_zone_is_the_own_zone_contact() {
+async fn legacy_contact_without_a_zone_is_tied_to_the_zone_it_meant() {
+    use dnsmesh_client::ClientError;
     use dnsmesh_storage::{ContactStore, NewContact, OpenedDb};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dmp.sqlite");
     let store = Arc::new(InMemoryDnsStore::new());
-    let sam = DmpClient::new(DmpClientConfig {
-        username: "sam".to_string(),
-        passphrase: "passphrase-for-sam".to_string(),
-        domain: "home.zone".to_string(),
-        kdf_salt: Some(salt("sam")),
-        db_path: Some(path.clone()),
-        writer: store.clone(),
-        reader: store.clone(),
-        rotation_chain_enabled: false,
-    })
-    .await
-    .unwrap();
+    let open_sam_in = |domain: &str| {
+        DmpClient::new(DmpClientConfig {
+            username: "sam".to_string(),
+            passphrase: "passphrase-for-sam".to_string(),
+            domain: domain.to_string(),
+            kdf_salt: Some(salt("sam")),
+            db_path: Some(path.clone()),
+            writer: store.clone(),
+            reader: store.clone(),
+            rotation_chain_enabled: false,
+        })
+    };
     let bob = make_client_in_zone("bob", "home.zone", store.clone()).await;
     bob.publish_identity(false).await.unwrap();
-    let pinned = sam.fetch_identity("bob@home.zone").await.unwrap();
-    let raw = ContactStore::new(OpenedDb::open(&path, sam.storage_key().as_ref()).unwrap());
-    let store_row = |domain: &str| {
-        raw.add_contact(NewContact {
-            username: "bob",
-            x25519_pk: &pinned.x25519_pk,
-            ed25519_spk: &pinned.ed25519_spk,
-            require_signing_key: false,
-            domain,
-        })
-        .unwrap();
-    };
-    store_row("");
 
+    let sam = open_sam_in("home.zone").await.unwrap();
+    let pinned = sam.fetch_identity("bob@home.zone").await.unwrap();
+    let key = sam.storage_key();
+    drop(sam);
+    {
+        let raw = ContactStore::new(OpenedDb::open(&path, key.as_ref()).unwrap());
+        // "Home.Zone." is the same address as "home.zone", with outdated keys.
+        for (username, domain, x25519_pk) in [
+            ("bob", "", pinned.x25519_pk),
+            ("eve", "Other.Zone.", [7; 32]),
+            ("kim", "home.zone", [8; 32]),
+            ("kim", "Home.Zone.", [9; 32]),
+        ] {
+            raw.add_contact(NewContact {
+                username,
+                x25519_pk: &x25519_pk,
+                ed25519_spk: &pinned.ed25519_spk,
+                require_signing_key: false,
+                domain,
+            })
+            .unwrap();
+        }
+    }
+
+    let expected = [
+        ("bob", "home.zone", pinned.x25519_pk),
+        ("eve", "other.zone", [7; 32]),
+        ("kim", "home.zone", [8; 32]),
+    ];
+    // Opened first where it always lived, then after moving to another node.
+    for own_zone in ["home.zone", "new.zone"] {
+        let sam = open_sam_in(own_zone).await.unwrap();
+        let listed = sam.list_contacts().await.unwrap();
+        let listed: Vec<_> = listed
+            .iter()
+            .map(|c| (c.username.as_str(), c.domain.as_str(), c.x25519_pk))
+            .collect();
+        assert_eq!(listed, expected, "identity in {own_zone}");
+        assert!(matches!(
+            sam.send_message("bob@new.zone", b"x").await.unwrap_err(),
+            ClientError::ContactNotFound { .. }
+        ));
+    }
+
+    let sam = open_sam_in("home.zone").await.unwrap();
     sam.send_message("bob@home.zone", b"hi").await.unwrap();
     assert_eq!(bob.receive_messages().await.unwrap().len(), 1);
-
-    assert!(
-        !sam.add_contact(pinned.clone()).await.unwrap(),
-        "already pinned"
-    );
-    let listed = sam.list_contacts().await.unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].domain, "home.zone");
-
-    // Two spellings side by side: re-adding leaves one, removing leaves none.
-    store_row("Home.Zone.");
-    assert_eq!(sam.list_contacts().await.unwrap().len(), 2);
-    sam.add_contact(pinned.clone()).await.unwrap();
-    assert_eq!(sam.list_contacts().await.unwrap().len(), 1);
-    store_row("");
-    assert_eq!(sam.list_contacts().await.unwrap().len(), 2);
+    assert!(!sam.add_contact(pinned).await.unwrap(), "already pinned");
     assert!(sam.remove_contact("bob@home.zone").await.unwrap());
-    assert!(sam.list_contacts().await.unwrap().is_empty());
+    assert_eq!(sam.list_contacts().await.unwrap().len(), 2);
 }
