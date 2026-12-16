@@ -247,8 +247,11 @@ impl DmpClient {
         let existing = self.stored_contacts(&contact.username, &contact.domain)?;
         if let Some((first, others)) = existing.split_first() {
             if first.domain != contact.domain {
-                self.contacts
-                    .set_contact_domain(&first.username, &first.domain, &contact.domain)?;
+                self.contacts.set_contact_domain(
+                    &first.username,
+                    &first.domain,
+                    &contact.domain,
+                )?;
             }
             // Left behind, these would keep the old keys trusted.
             for old in others {
