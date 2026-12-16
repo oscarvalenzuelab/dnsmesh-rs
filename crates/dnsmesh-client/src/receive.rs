@@ -155,13 +155,8 @@ impl DmpClient {
         zones.push(self.domain.clone());
         seen_zone.insert(self.domain.clone());
         for contact in &listed {
-            let zone = if contact.domain.is_empty() {
-                continue;
-            } else {
-                &contact.domain
-            };
-            if seen_zone.insert(zone.clone()) {
-                zones.push(zone.clone());
+            if seen_zone.insert(contact.domain.clone()) {
+                zones.push(contact.domain.clone());
             }
         }
 
