@@ -6,12 +6,15 @@
 //! "did I get records back?" not a taxonomy of DNS failure modes.
 //!
 //! [`ResolverPool`] asks the highest-priority upstream first and, if that one has
-//! no record, asks the rest at the same time. A host with too many consecutive
-//! transport failures is skipped until its cooldown elapses, unless no other
-//! host gives an answer. NXDOMAIN / NoAnswer answers are buffered: a not-found is only
-//! treated as a health failure if a lower-priority resolver retroactively
-//! produces a real answer for the same name (the "oracle rule" — a successful
-//! lookup proves earlier resolvers were lying or stale).
+//! no record, asks the rest at the same time. A failing host loses priority until
+//! its cooldown elapses. It is still asked, because a host that refuses one zone
+//! or lacks one record may be the only one serving another. Only a host that did
+//! not reply at all is skipped, and only while some other host gives an answer.
+//!
+//! NXDOMAIN / NoAnswer answers are buffered: a not-found is only treated as a
+//! health failure if another resolver then produces a real answer for the same
+//! name (the "oracle rule" — a successful lookup proves the resolvers that had
+//! already answered were lying or stale).
 
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -121,19 +124,30 @@ struct HostState {
 struct HostHealth {
     consecutive_failures: u32,
     last_failure: Option<Instant>,
+    /// The last failure was silence rather than an unhelpful reply.
+    unresponsive: bool,
+}
+
+/// Why a host is being marked down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// It replied, but with an error or a not-found another host disproved.
+    BadReply,
+    /// It did not reply.
+    NoReply,
 }
 
 impl HostState {
     fn record_success(&self) {
         let mut h = self.health.lock();
-        h.consecutive_failures = 0;
-        h.last_failure = None;
+        *h = HostHealth::default();
     }
 
-    fn record_failure(&self) {
+    fn record_failure(&self, failure: Failure) {
         let mut h = self.health.lock();
         h.consecutive_failures = h.consecutive_failures.saturating_add(1);
         h.last_failure = Some(Instant::now());
+        h.unresponsive = failure == Failure::NoReply;
     }
 
     fn is_cooled_down(&self, threshold: u32, cooldown: Duration) -> bool {
@@ -142,6 +156,10 @@ impl HostState {
             return false;
         }
         h.last_failure.is_some_and(|ts| ts.elapsed() < cooldown)
+    }
+
+    fn is_unresponsive(&self) -> bool {
+        self.health.lock().unresponsive
     }
 
     fn last_failure_age(&self) -> Duration {
@@ -156,8 +174,9 @@ impl HostState {
 ///
 /// The first host in insertion order is asked alone, so a record it holds costs
 /// one query. If it has nothing, the remaining hosts are asked concurrently and
-/// the first non-empty TXT answer wins. Hosts with recent transport failures are
-/// skipped until their cooldown elapses, unless no other host gives an answer.
+/// the first non-empty TXT answer wins. Hosts that recently failed go last, and
+/// those that did not reply at all are skipped until their cooldown elapses,
+/// unless no other host gives an answer.
 #[derive(Debug)]
 pub struct ResolverPool {
     states: Vec<Arc<HostState>>,
@@ -250,7 +269,8 @@ impl ResolverPool {
         self.states.is_empty()
     }
 
-    /// Split the hosts into those in good standing and those cooling down.
+    /// Split the hosts into those worth asking now, best first, and those to
+    /// leave alone because they recently did not reply.
     fn host_tiers(&self) -> [Vec<Arc<HostState>>; 2] {
         let cooldown = self.config.cooldown;
         let threshold = self.config.failure_threshold;
@@ -265,7 +285,11 @@ impl ResolverPool {
         }
         // Within deferred tier, oldest-failure-first: most likely recovered.
         deferred.sort_by_key(|s| std::cmp::Reverse(s.last_failure_age()));
-        [preferred, deferred]
+        let (silent, demoted) = deferred
+            .into_iter()
+            .partition::<Vec<_>, _>(|s| s.is_unresponsive());
+        preferred.extend(demoted);
+        [preferred, silent]
     }
 }
 
@@ -295,12 +319,12 @@ async fn query_tier(hosts: &[Arc<HostState>], name: &str) -> Result<TierOutcome,
                     state.record_success();
                     // Oracle rule: any earlier "not found" is now an oracle failure.
                     for buf in &not_found {
-                        buf.record_failure();
+                        buf.record_failure(Failure::BadReply);
                     }
                     return Ok(TierOutcome::Found(values));
                 }
                 HostOutcome::NotFound => not_found.push(state),
-                HostOutcome::Transport => state.record_failure(),
+                HostOutcome::Failed(failure) => state.record_failure(failure),
                 HostOutcome::BadName(reason) => {
                     // Caller bug — surface eagerly, don't try the rest of the pool.
                     return Err(NetError::InvalidName {
@@ -330,8 +354,9 @@ enum HostOutcome {
     Found(Vec<String>),
     /// Authoritative not-found (NXDOMAIN or NoAnswer). Provisionally healthy.
     NotFound,
-    /// Transport failure (timeout, refused, resolver unreachable). Health -1.
-    Transport,
+    /// No usable answer (timeout, unreachable, or an error such as REFUSED).
+    /// Health -1.
+    Failed(Failure),
     /// The query name itself is malformed — caller bug, not a resolver fault.
     /// Bubbles up as [`NetError::InvalidName`] without poisoning resolver health.
     BadName(String),
@@ -351,9 +376,9 @@ impl DnsRecordReader for ResolverPool {
             });
         }
 
-        // A cooling-down host is only consulted when no healthy host answered.
-        // Waiting on it for every absent name costs its full timeout each time,
-        // and most mailbox slots are absent.
+        // A host that recently did not reply is only consulted when no other host
+        // answered. Waiting on it for every absent name costs its full timeout
+        // each time, and most mailbox slots are absent.
         for tier in self.host_tiers() {
             match query_tier(&tier, name).await? {
                 TierOutcome::Found(values) => return Ok(Some(values)),
@@ -395,12 +420,14 @@ async fn query_one(state: &HostState, name: &str) -> HostOutcome {
 }
 
 fn classify_error(err: &HickoryNetError) -> HostOutcome {
-    // Three buckets:
+    // Four buckets:
     // - `NoRecordsFound` (NXDOMAIN/NoAnswer) — authoritative "no such record",
     //   provisionally healthy.
     // - `DomainNameTooLong` / label-syntax errors — caller-supplied name is
     //   malformed; surface as `BadName` so we don't poison resolver health on
     //   a typo.
+    // - Any other DNS-level error (REFUSED, SERVFAIL) — the host is up but did
+    //   not help with this name.
     // - Everything else — transport-level fault.
     match err {
         HickoryNetError::Dns(DnsError::NoRecordsFound(_)) => HostOutcome::NotFound,
@@ -410,7 +437,8 @@ fn classify_error(err: &HickoryNetError) -> HostOutcome {
             )
             | ProtoError::CharacterDataTooLong { .. },
         ) => HostOutcome::BadName(err.to_string()),
-        _ => HostOutcome::Transport,
+        HickoryNetError::Dns(_) => HostOutcome::Failed(Failure::BadReply),
+        _ => HostOutcome::Failed(Failure::NoReply),
     }
 }
 
@@ -476,7 +504,10 @@ mod tests {
     /// What a fake upstream does with a query once it has counted it.
     enum Reply {
         Nxdomain,
+        Refused,
         Txt,
+        /// Answer with the record, but well after an immediate reply would land.
+        SlowTxt,
         /// Hold the answer until this many hosts have been asked.
         NxdomainAfter(Arc<tokio::sync::Barrier>),
         Silent,
@@ -499,6 +530,11 @@ mod tests {
                 let (rcode, answers) = match &reply {
                     Reply::Silent => continue,
                     Reply::Txt => (0x80, 1),
+                    Reply::SlowTxt => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        (0x80, 1)
+                    }
+                    Reply::Refused => (0x85, 0),
                     Reply::Nxdomain => (0x83, 0),
                     Reply::NxdomainAfter(barrier) => {
                         barrier.wait().await;
@@ -554,15 +590,39 @@ mod tests {
     #[tokio::test]
     async fn record_held_by_one_host_beats_not_found_from_the_others() {
         let (a, _) = fake_host(Reply::Nxdomain).await;
-        let (b, _) = fake_host(Reply::Silent).await;
-        let (c, _) = fake_host(Reply::Txt).await;
-        let pool = pool_of(vec![a, b, c]);
+        let (b, _) = fake_host(Reply::Nxdomain).await;
+        let (c, _) = fake_host(Reply::Silent).await;
+        let (d, _) = fake_host(Reply::SlowTxt).await;
+        let pool = pool_of(vec![a, b, c, d]);
         assert_eq!(
             pool.query_txt_record(NAME).await.unwrap(),
             Some(vec!["hello".to_string()])
         );
-        // Only the host that was proved wrong is demoted.
-        assert_eq!(failures(&pool), [1, 0, 0]);
+        // Only the hosts that were proved wrong are demoted.
+        assert_eq!(failures(&pool), [1, 1, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn host_that_replied_unhelpfully_is_still_asked() {
+        // A split-horizon resolver refuses outside names but is the only one
+        // serving an internal zone, so refusing one name must not hide others.
+        let (public, _) = fake_host(Reply::Nxdomain).await;
+        let (internal, hits) = fake_host(Reply::Refused).await;
+        let pool = pool_of(vec![public, internal]);
+        assert_eq!(pool.query_txt_record(NAME).await.unwrap(), None);
+        assert_eq!(failures(&pool), [0, 1]);
+        let before = hits.load(Ordering::SeqCst);
+        assert_eq!(pool.query_txt_record(NAME).await.unwrap(), None);
+        assert!(hits.load(Ordering::SeqCst) > before);
+    }
+
+    #[tokio::test]
+    async fn host_demoted_by_the_oracle_rule_is_still_asked() {
+        let (a, _) = fake_host(Reply::Nxdomain).await;
+        let (b, _) = fake_host(Reply::Txt).await;
+        let pool = pool_of(vec![a, b]);
+        pool.states[1].record_failure(Failure::BadReply);
+        assert!(pool.query_txt_record(NAME).await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -575,21 +635,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cooling_host_is_left_alone_when_a_healthy_host_answers() {
+    async fn silent_host_is_left_alone_when_another_host_answers() {
         let (a, a_hits) = fake_host(Reply::Silent).await;
         let (b, _) = fake_host(Reply::Nxdomain).await;
         let pool = pool_of(vec![a, b]);
-        pool.states[0].record_failure();
+        pool.states[0].record_failure(Failure::NoReply);
         assert_eq!(pool.query_txt_record(NAME).await.unwrap(), None);
         assert_eq!(a_hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn cooling_host_is_still_tried_when_no_healthy_host_answers() {
+    async fn silent_host_is_still_tried_when_no_other_host_answers() {
         let (a, _) = fake_host(Reply::Txt).await;
         let (b, _) = fake_host(Reply::Silent).await;
         let pool = pool_of(vec![a, b]);
-        pool.states[0].record_failure();
+        pool.states[0].record_failure(Failure::NoReply);
         assert!(pool.query_txt_record(NAME).await.unwrap().is_some());
         assert_eq!(failures(&pool), [0, 1]);
     }
