@@ -146,7 +146,7 @@ impl ContactStore {
         }
     }
 
-    /// Every contact with this username, one per zone, sorted by zone.
+    /// Every contact stored with this username, sorted by zone.
     pub fn find_contacts(&self, username: &str) -> Result<Vec<Contact>, StorageError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(

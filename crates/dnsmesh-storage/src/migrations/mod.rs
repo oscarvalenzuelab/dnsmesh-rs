@@ -53,5 +53,13 @@ mod tests {
              VALUES ('ana', x'05', x'06', 333, 'b.zone');",
         )
         .unwrap();
+        let anas: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM contacts WHERE username = 'ana'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(anas, 2);
     }
 }

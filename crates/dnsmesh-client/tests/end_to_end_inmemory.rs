@@ -1498,10 +1498,21 @@ async fn same_username_in_two_zones_reaches_the_right_person() {
         .send_message("ana@a.zone", b"for ana at a")
         .await
         .unwrap();
-    sender
+    let sent = sender
         .send_message_with_claim("ana@B.zone.", b"for ana at b", &["home.zone"])
         .await
         .unwrap();
+    let claim_at = |who: &DmpClient| {
+        let id = derive_user_id(&who.x25519_public_key_hex_bytes());
+        let slot = u8::try_from(slot_for_msg_id(&sent.msg_id)).unwrap();
+        dnsmesh_core::claim::claim_rrset_name(&id, slot, "home.zone").unwrap()
+    };
+    let claim = |name: String| {
+        let store = store.clone();
+        async move { store.query_txt_record(&name).await.unwrap() }
+    };
+    assert!(claim(claim_at(&ana_b)).await.is_some(), "claim for b");
+    assert!(claim(claim_at(&ana_a)).await.is_none(), "no claim for a");
 
     let bodies = |msgs: Vec<dnsmesh_client::InboxMessage>| {
         msgs.into_iter().map(|m| m.plaintext).collect::<Vec<_>>()

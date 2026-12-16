@@ -269,15 +269,11 @@ impl DmpClient {
             Err(ClientError::ContactNotFound { .. }) => return Ok(false),
             Err(e) => return Err(e),
         };
-        // A legacy spelling of the same zone may sit beside the canonical
-        // row; leaving it would bring the contact back.
-        let mut removed = false;
-        for row in self.contacts.find_contacts(&contact.username)? {
-            if self.contact_zone(&row.domain) == contact.domain {
-                removed |= self.contacts.remove_contact(&row.username, &row.domain)?;
-            }
+        // The row may still hold a legacy spelling of the zone.
+        match self.stored_contact(&contact.username, &contact.domain)? {
+            Some(row) => Ok(self.contacts.remove_contact(&row.username, &row.domain)?),
+            None => Ok(false),
         }
-        Ok(removed)
     }
 
     /// List every pinned contact, sorted alphabetically.
