@@ -37,8 +37,9 @@ mod tests {
 
         let rows: Vec<String> = conn
             .prepare(
-                "SELECT concat_ws('|', username, domain, hex(x25519_pk), hex(ed25519_spk), \
-                 first_seen_ts, require_signing_key) FROM contacts ORDER BY username",
+                "SELECT username || '|' || domain || '|' || hex(x25519_pk) || '|' || \
+                 hex(ed25519_spk) || '|' || first_seen_ts || '|' || require_signing_key \
+                 FROM contacts ORDER BY username",
             )
             .unwrap()
             .query_map([], |r| r.get(0))
