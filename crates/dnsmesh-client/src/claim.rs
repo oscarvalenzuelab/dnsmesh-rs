@@ -32,7 +32,7 @@ use std::collections::HashSet;
 use dnsmesh_core::claim::{claim_rrset_name, ClaimRecord, MAX_SLOT};
 use dnsmesh_core::crypto::derive_user_id;
 use dnsmesh_core::manifest::SlotManifest;
-use dnsmesh_storage::NewIntro;
+use dnsmesh_net::DnsRecordWriter;
 
 use crate::addressing::{
     slot_domain, slot_for_msg_id, DEFAULT_TTL_SECONDS, MAX_MESSAGE_TTL_SECONDS,
@@ -40,7 +40,7 @@ use crate::addressing::{
 };
 use crate::client::DmpClient;
 use crate::error::ClientError;
-use crate::receive::{query_slots, InboxMessage};
+use crate::receive::{query_slots, InboxMessage, Standing};
 
 /// Acceptable clock skew when verifying inbound claim freshness. Matches
 /// the Python default in `dmp/core/claim.py` (60 seconds).
@@ -118,6 +118,26 @@ impl DmpClient {
         exp: u64,
         provider_zone: &str,
     ) -> Result<bool, ClientError> {
+        self.publish_claim_through(
+            self.writer.as_ref(),
+            recipient_id,
+            slot,
+            msg_id,
+            exp,
+            provider_zone,
+        )
+        .await
+    }
+
+    async fn publish_claim_through(
+        &self,
+        writer: &dyn DnsRecordWriter,
+        recipient_id: &[u8; 32],
+        slot: u8,
+        msg_id: &[u8; 16],
+        exp: u64,
+        provider_zone: &str,
+    ) -> Result<bool, ClientError> {
         if slot > MAX_SLOT {
             return Err(ClientError::InvalidConfig(format!(
                 "publish_claim: slot {slot} exceeds MAX_SLOT ({MAX_SLOT})",
@@ -143,10 +163,7 @@ impl DmpClient {
         let name = claim_rrset_name(recipient_id, slot, provider_zone)
             .map_err(|e| ClientError::InvalidConfig(format!("claim_rrset_name: {e}")))?;
         let ttl_u32 = u32::try_from(exp.saturating_sub(now)).unwrap_or(u32::MAX);
-        let ok = self
-            .writer
-            .publish_txt_record(&name, &wire, ttl_u32)
-            .await?;
+        let ok = writer.publish_txt_record(&name, &wire, ttl_u32).await?;
         Ok(ok)
     }
 
@@ -204,22 +221,46 @@ impl DmpClient {
         // addressed to different people.
         let contact = self.resolve_contact(recipient)?;
         let msg_id = self.publish_message(&contact, plaintext, now, exp).await?;
-        let recipient_id = derive_user_id(&contact.x25519_pk);
+        let claim_failures = self
+            .publish_claims(
+                self.writer.as_ref(),
+                &derive_user_id(&contact.x25519_pk),
+                &msg_id,
+                exp,
+                options.claim_via,
+            )
+            .await?;
+        Ok(ClaimSend {
+            msg_id,
+            claim_failures,
+        })
+    }
+
+    /// Publish a claim for a message at every zone in `zones`. Returns the
+    /// zones that did not take it.
+    pub(crate) async fn publish_claims(
+        &self,
+        writer: &dyn DnsRecordWriter,
+        recipient_id: &[u8; 32],
+        msg_id: &[u8; 16],
+        exp: u64,
+        zones: &[&str],
+    ) -> Result<Vec<ClaimFailure>, ClientError> {
         // `slot_for_msg_id` returns a u32 because the manifest helpers
         // build DNS labels from it; ClaimRecord.slot is u8 because
         // claim labels share the same 0..=MAX_SLOT (9) space. The
         // narrowing is bounded — slot_for_msg_id is `% SLOT_COUNT` so
         // the result always fits.
-        let slot_u32 = slot_for_msg_id(&msg_id);
+        let slot_u32 = slot_for_msg_id(msg_id);
         let slot = u8::try_from(slot_u32).map_err(|_| {
             ClientError::InvalidConfig(format!(
                 "send: slot {slot_u32} from slot_for_msg_id does not fit in u8",
             ))
         })?;
         let mut claim_failures = Vec::new();
-        for zone in options.claim_via {
+        for zone in zones {
             match self
-                .publish_claim(&recipient_id, slot, &msg_id, exp, zone)
+                .publish_claim_through(writer, recipient_id, slot, msg_id, exp, zone)
                 .await
             {
                 Ok(true) => {}
@@ -244,10 +285,7 @@ impl DmpClient {
                 }
             }
         }
-        Ok(ClaimSend {
-            msg_id,
-            claim_failures,
-        })
+        Ok(claim_failures)
     }
 
     /// Walk every claim slot at `provider_zone` for messages addressed
@@ -261,7 +299,8 @@ impl DmpClient {
     /// * Pinned-contacts mode + un-pinned + denylisted → drop.
     /// * Pinned-contacts mode + un-pinned + un-denylisted → quarantine
     ///   in the intro queue.
-    /// * TOFU mode (zero pinned contacts) → inbox.
+    /// * TOFU mode (zero pinned contacts, no group) → inbox.
+    /// * Group message → the group rules, whoever sent it.
     ///
     /// Manifests are looked up at `claim.sender_mailbox_domain` (NOT
     /// `provider_zone`) — same chunk-zone integrity rule as
@@ -282,7 +321,9 @@ impl DmpClient {
         self.prekeys.cleanup_expired()?;
         let listed = self.list_contacts().await?;
         let pinned: HashSet<[u8; 32]> = listed.iter().map(|c| c.ed25519_spk).collect();
-        let tofu_mode = pinned.is_empty();
+        let groups = self.group_store.list()?;
+        let group_peers = self.group_peers(&groups);
+        let tofu_mode = pinned.is_empty() && !Self::in_a_group(&groups);
 
         let names = (0..=MAX_SLOT)
             .map(|slot| claim_rrset_name(&self.user_id, slot, provider_zone))
@@ -321,7 +362,10 @@ impl DmpClient {
                         false
                     };
                 let quarantine = !tofu_mode && !in_pinned_set && !rotation_accepted;
-                if quarantine && self.intro_queue.is_blocked(&claim.sender_spk)? {
+                let blocked = !in_pinned_set
+                    && !rotation_accepted
+                    && self.intro_queue.is_blocked(&claim.sender_spk)?;
+                if quarantine && blocked && !group_peers.contains(&claim.sender_spk) {
                     continue;
                 }
                 if in_pinned_set
@@ -356,22 +400,12 @@ impl DmpClient {
                 else {
                     continue;
                 };
-                self.replay_cache.record(
-                    &manifest.sender_spk,
-                    &manifest.msg_id,
-                    Some(manifest.exp),
-                )?;
-                self.retire_prekey(manifest.prekey_id);
-                if quarantine {
-                    let _ = self.intro_queue.enqueue(NewIntro {
-                        sender_spk: &manifest.sender_spk,
-                        sender_username: decoded.sender_label.as_deref(),
-                        msg_id: &manifest.msg_id,
-                        payload: &decoded.plaintext,
-                        expires_at: manifest.exp,
-                    })?;
-                } else {
-                    delivered.push(decoded);
+                let standing = Standing {
+                    quarantine,
+                    blocked,
+                };
+                if !self.settle(&manifest, decoded, standing, &mut delivered)? {
+                    continue;
                 }
                 // Last, for the same reason as in `receive_messages`.
                 if unpublished.insert(manifest.prekey_id) {

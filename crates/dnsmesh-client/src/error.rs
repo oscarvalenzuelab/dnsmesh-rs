@@ -71,6 +71,10 @@ pub enum ClientError {
         name: String,
     },
 
+    /// A group could not be changed as asked. The text is for the user.
+    #[error("{0}")]
+    Group(String),
+
     /// Crypto layer failed (Argon2id KDF, ECDH, AEAD).
     #[error(transparent)]
     Crypto(#[from] CryptoError),

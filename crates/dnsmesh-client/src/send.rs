@@ -13,6 +13,7 @@ use dnsmesh_core::erasure;
 use dnsmesh_core::manifest::{SlotManifest, NO_PREKEY};
 use dnsmesh_core::message::{DMPHeader, DMPMessage, MessageType};
 use dnsmesh_core::prekeys::{prekey_rrset_name, Prekey};
+use dnsmesh_net::DnsRecordWriter;
 use rand_core::{OsRng, RngCore};
 
 use crate::addressing::{chunk_domain, msg_key, slot_domain, slot_for_msg_id};
@@ -95,6 +96,7 @@ impl DmpClient {
     /// was accepted.
     async fn publish_chunks(
         &self,
+        writer: &dyn DnsRecordWriter,
         shares: &[Vec<u8>],
         key: &str,
         ttl_u32: u32,
@@ -106,7 +108,7 @@ impl DmpClient {
             let cn =
                 u32::try_from(chunk_num).expect("chunk_num was bounded by n which fits in u32");
             let name = chunk_domain(key, cn, &self.domain);
-            let ok = self.writer.publish_txt_record(&name, &txt, ttl_u32).await?;
+            let ok = writer.publish_txt_record(&name, &txt, ttl_u32).await?;
             if !ok {
                 return Err(ClientError::PublishFailed {
                     kind: "chunk",
@@ -177,6 +179,21 @@ impl DmpClient {
         now: u64,
         exp: u64,
     ) -> Result<[u8; 16], ClientError> {
+        let payload = self.maybe_wrap_envelope(contact, plaintext).await;
+        self.publish_payload(self.writer.as_ref(), contact, &payload, now, exp)
+            .await
+    }
+
+    /// Encrypt `payload`, which already has its header, and publish it
+    /// through `writer`.
+    pub(crate) async fn publish_payload(
+        &self,
+        writer: &dyn DnsRecordWriter,
+        contact: &Contact,
+        payload: &[u8],
+        now: u64,
+        exp: u64,
+    ) -> Result<[u8; 16], ClientError> {
         let recipient_id = derive_user_id(&contact.x25519_pk);
         let mut msg_id = [0u8; 16];
         OsRng.fill_bytes(&mut msg_id);
@@ -187,8 +204,6 @@ impl DmpClient {
             Some((pid, pk)) => (pid, pk),
             None => (NO_PREKEY, contact.x25519_pk),
         };
-
-        let plaintext_owned = self.maybe_wrap_envelope(contact, plaintext).await;
 
         // Encrypt with header-bound AAD. The AAD is a `DMPHeader` block with
         // `total_chunks=0` so it stays stable regardless of the post-
@@ -203,7 +218,7 @@ impl DmpClient {
         );
         let encrypted =
             self.crypto
-                .encrypt_for_recipient(&plaintext_owned, &recipient_pubkey, Some(&aad))?;
+                .encrypt_for_recipient(payload, &recipient_pubkey, Some(&aad))?;
 
         // Build the outer DMPMessage frame.  The header here uses the real
         // chunk count (set after erasure encode), unlike the AAD block.
@@ -245,7 +260,7 @@ impl DmpClient {
         let sender_spk = self.crypto.signing_public_key_bytes();
         let key = msg_key(&msg_id, &recipient_id, &sender_spk);
 
-        self.publish_chunks(&shares, &key, ttl_u32).await?;
+        self.publish_chunks(writer, &shares, &key, ttl_u32).await?;
 
         let manifest = SlotManifest {
             msg_id,
@@ -260,8 +275,7 @@ impl DmpClient {
         let slot_record = manifest.sign(&self.crypto)?;
         let slot = slot_for_msg_id(&msg_id);
         let slot_name = slot_domain(&recipient_id, slot, &self.domain);
-        let ok = self
-            .writer
+        let ok = writer
             .publish_txt_record(&slot_name, &slot_record, ttl_u32)
             .await?;
         if !ok {

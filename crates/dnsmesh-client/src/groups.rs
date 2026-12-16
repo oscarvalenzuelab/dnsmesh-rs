@@ -1,0 +1,1058 @@
+//! Group chats: making a group, changing who is in it, joining and leaving.
+//!
+//! One person runs a group and is the only one who can change its member
+//! list. Everybody else gets that list as an encrypted message.
+//!
+//! Nothing here talks to the network except [`DmpClient::sync_groups`]. Every
+//! other call, and every group message that arrives, changes the local
+//! database and marks who has to hear about it. `sync_groups` then sends what
+//! is marked, so a call that was cut short is finished by the next one.
+
+use std::collections::HashSet;
+
+use dnsmesh_core::crypto::derive_user_id;
+use dnsmesh_core::envelope::{self, canonicalize_address};
+use dnsmesh_core::group::{
+    clean_group_name, group_id, GroupKind, GroupTag, ListedMember, MemberList, MAX_GROUP_MEMBERS,
+    MAX_GROUP_NAME_CHARS,
+};
+use dnsmesh_core::identity::parse_address;
+use dnsmesh_storage::{GroupState, StoredGroup, StoredMember};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
+use rand_core::{OsRng, RngCore};
+
+use crate::addressing::MAX_MESSAGE_TTL_SECONDS;
+use crate::client::DmpClient;
+use crate::contacts::Contact;
+use crate::error::ClientError;
+use crate::receive::unix_now;
+
+const DAY: u64 = 24 * 60 * 60;
+
+/// Wait after a failed send before trying that person again.
+const RETRY_SECONDS: u64 = 5 * 60;
+
+/// How long somebody who does not answer keeps getting the list.
+const REPEAT_FOR_SECONDS: u64 = 7 * DAY;
+
+/// Shortest time between two requests for a newer list, and between two
+/// reminders that we left.
+const REMIND_SECONDS: u64 = 60 * 60;
+
+/// How many people to send to at once.
+const SEND_CONCURRENCY: usize = 4;
+
+/// A group as the user sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub id: [u8; 16],
+    pub name: String,
+    pub state: GroupState,
+    /// We run this group.
+    pub owned: bool,
+    /// Address of the person who runs it.
+    pub owner: String,
+    pub version: u64,
+    pub members: Vec<GroupMember>,
+}
+
+/// One person in a [`Group`], including ourselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct GroupMember {
+    pub address: String,
+    pub ed25519_spk: [u8; 32],
+    pub is_owner: bool,
+    pub is_me: bool,
+    /// Whether they answered the invite. Only the owner knows.
+    pub joined: Option<bool>,
+    /// When we first saw them in the group, Unix seconds.
+    pub added_at: u64,
+    /// They left, and the owner has not sent a new list yet.
+    pub has_left: bool,
+    /// We have this address as a contact with other keys. Nothing is sent to
+    /// them in this group until the two agree.
+    pub key_conflict: bool,
+    /// We blocked them.
+    pub blocked: bool,
+}
+
+/// Something [`DmpClient::sync_groups`] could not send. It is tried again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupFailure {
+    pub group_id: [u8; 16],
+    pub address: String,
+    pub reason: String,
+}
+
+/// What became of a group message that arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Dealt with, or not for us.
+    Done,
+    /// Cannot be judged yet. Look at it again on the next check.
+    Later,
+}
+
+/// A group message that arrived, already decrypted.
+pub(crate) struct Arrived<'a> {
+    pub(crate) sender_spk: [u8; 32],
+    /// The sender's address, if it was verified.
+    pub(crate) sender_label: Option<&'a str>,
+    pub(crate) blocked: bool,
+    pub(crate) tag: &'a GroupTag,
+    pub(crate) body: &'a [u8],
+}
+
+/// One message `sync_groups` has to send.
+struct Errand {
+    group_id: [u8; 16],
+    /// Version and state this is about. If either changes while we send, the
+    /// person still has to hear the newer thing.
+    version: u64,
+    state: GroupState,
+    to: Contact,
+    address: String,
+    kind: GroupKind,
+    body: Vec<u8>,
+    claim: bool,
+}
+
+fn refused(text: impl Into<String>) -> ClientError {
+    ClientError::Group(text.into())
+}
+
+fn no_such_group() -> ClientError {
+    refused("that group does not exist")
+}
+
+/// The list as everyone else should see it.
+fn list_of(group: &StoredGroup) -> MemberList {
+    MemberList {
+        nonce: group.nonce,
+        name: group.name.clone(),
+        members: group
+            .members
+            .iter()
+            .filter(|m| !m.removed)
+            .map(|m| ListedMember {
+                address: m.address.clone(),
+                x25519_pk: m.x25519_pk,
+                ed25519_spk: m.ed25519_spk,
+                since: m.since,
+            })
+            .collect(),
+    }
+}
+
+fn find<'a>(group: &'a StoredGroup, spk: &[u8; 32]) -> Option<&'a StoredMember> {
+    group.members.iter().find(|m| m.ed25519_spk == *spk)
+}
+
+fn find_mut<'a>(group: &'a mut StoredGroup, spk: &[u8; 32]) -> Option<&'a mut StoredMember> {
+    group.members.iter_mut().find(|m| m.ed25519_spk == *spk)
+}
+
+/// Rows for a list that arrived. What we know about a person is kept while
+/// their stay in the group is the same one.
+fn rows_from(list: MemberList, known: &[StoredMember], now: u64) -> Vec<StoredMember> {
+    list.members
+        .into_iter()
+        .map(|m| {
+            let before = known
+                .iter()
+                .find(|k| k.ed25519_spk == m.ed25519_spk && k.since == m.since);
+            StoredMember {
+                has_left: before.is_some_and(|k| k.has_left),
+                added_at: before.map_or(now, |k| k.added_at),
+                address: m.address,
+                x25519_pk: m.x25519_pk,
+                ed25519_spk: m.ed25519_spk,
+                since: m.since,
+                removed: false,
+                acked_version: 0,
+                notice_due: false,
+                last_try_at: 0,
+            }
+        })
+        .collect()
+}
+
+/// Take the next version of a list we run, and mark everyone who has to hear
+/// it. People removed earlier already have their last word on the way.
+fn announce(group: &mut StoredGroup, me: &[u8; 32], now: u64) {
+    group.version += 1;
+    group.changed_at = now;
+    for member in &mut group.members {
+        if member.ed25519_spk != *me && !member.removed {
+            member.notice_due = true;
+            member.last_try_at = 0;
+        }
+    }
+}
+
+fn waited(since: u64, seconds: u64, now: u64) -> bool {
+    // 0 stands for "never". The clock may have been set back.
+    since == 0 || now.abs_diff(since) >= seconds
+}
+
+impl DmpClient {
+    fn my_spk(&self) -> [u8; 32] {
+        self.crypto.signing_public_key_bytes()
+    }
+
+    fn my_group_address(&self) -> Result<String, ClientError> {
+        canonicalize_address(&format!("{}@{}", self.username, self.domain))
+            .ok_or_else(|| refused("this identity's address cannot be used in a group"))
+    }
+
+    /// Every group, oldest first, except invites that were turned down.
+    pub fn groups(&self) -> Result<Vec<Group>, ClientError> {
+        self.group_store
+            .list()?
+            .into_iter()
+            .filter(|g| g.state != GroupState::Ignored)
+            .map(|g| self.view(g))
+            .collect()
+    }
+
+    fn group(&self, id: &[u8; 16]) -> Result<Group, ClientError> {
+        let group = self.group_store.get(id)?.ok_or_else(no_such_group)?;
+        self.view(group)
+    }
+
+    fn view(&self, group: StoredGroup) -> Result<Group, ClientError> {
+        let me = self.my_spk();
+        let owned = group.owner_spk == me;
+        let run_by = find(&group, &group.owner_spk).map_or_else(String::new, |m| m.address.clone());
+        let mut members = Vec::with_capacity(group.members.len());
+        for m in group.members {
+            if m.removed {
+                continue;
+            }
+            let is_me = m.ed25519_spk == me;
+            members.push(GroupMember {
+                is_owner: m.ed25519_spk == group.owner_spk,
+                is_me,
+                joined: (owned && !is_me).then_some(m.acked_version >= m.since),
+                added_at: m.added_at,
+                has_left: m.has_left,
+                key_conflict: !is_me && self.has_other_keys(&m)?,
+                blocked: !is_me && self.is_blocked_sender(&m.ed25519_spk)?,
+                address: m.address,
+                ed25519_spk: m.ed25519_spk,
+            });
+        }
+        Ok(Group {
+            id: group.group_id,
+            name: group.name,
+            state: group.state,
+            owned,
+            owner: run_by,
+            version: group.version,
+            members,
+        })
+    }
+
+    /// The contact pinned under exactly this address.
+    fn contact_at(&self, address: &str) -> Result<Option<Contact>, ClientError> {
+        match self.resolve_contact(address) {
+            Ok(contact) => Ok(Some(contact)),
+            Err(ClientError::ContactNotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn has_other_keys(&self, member: &StoredMember) -> Result<bool, ClientError> {
+        Ok(self.contact_at(&member.address)?.is_some_and(|c| {
+            c.ed25519_spk != member.ed25519_spk || c.x25519_pk != member.x25519_pk
+        }))
+    }
+
+    /// Blocked, and not a contact. Pinning someone outranks an older block.
+    fn is_blocked_sender(&self, spk: &[u8; 32]) -> Result<bool, ClientError> {
+        Ok(self.intro_queue.is_blocked(spk)?
+            && !self
+                .contacts
+                .list_contacts()?
+                .iter()
+                .any(|c| c.ed25519_spk == *spk))
+    }
+
+    /// New rows for `contacts`, who join in list version `since`.
+    fn rows_for_contacts(
+        &self,
+        contacts: &[&str],
+        since: u64,
+        now: u64,
+    ) -> Result<Vec<StoredMember>, ClientError> {
+        contacts
+            .iter()
+            .map(|name| {
+                let contact = self.resolve_contact(name)?;
+                let address = format!("{}@{}", contact.username, contact.domain);
+                let address = canonicalize_address(&address)
+                    .ok_or_else(|| refused(format!("{address} cannot be used in a group")))?;
+                Ok(StoredMember {
+                    address,
+                    x25519_pk: contact.x25519_pk,
+                    ed25519_spk: contact.ed25519_spk,
+                    since,
+                    has_left: false,
+                    removed: false,
+                    acked_version: 0,
+                    added_at: now,
+                    notice_due: true,
+                    last_try_at: 0,
+                })
+            })
+            .collect()
+    }
+
+    /// Make a group with `contacts`, given as for [`Self::send_message`].
+    /// They hear about it on the next [`Self::sync_groups`].
+    pub fn create_group(&self, name: &str, contacts: &[&str]) -> Result<Group, ClientError> {
+        if contacts.is_empty() {
+            return Err(refused("a group needs at least one other person"));
+        }
+        let now = unix_now();
+        let me = self.my_spk();
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let mut members = vec![StoredMember {
+            address: self.my_group_address()?,
+            x25519_pk: self.crypto.public_key_bytes(),
+            ed25519_spk: me,
+            since: 1,
+            has_left: false,
+            removed: false,
+            acked_version: 1,
+            added_at: now,
+            notice_due: false,
+            last_try_at: 0,
+        }];
+        members.extend(self.rows_for_contacts(contacts, 1, now)?);
+        let group = StoredGroup {
+            group_id: group_id(&me, &nonce),
+            nonce,
+            name: checked_name(name)?,
+            owner_spk: me,
+            version: 1,
+            state: GroupState::Joined,
+            changed_at: now,
+            ack_due: false,
+            ask_due: false,
+            last_ask_at: 0,
+            members,
+        };
+        check_members(&group)?;
+        // An address that is too long shows here instead of on every send.
+        self.wrap_for_group(&group.group_id, 1, GroupKind::List, &[])?;
+        if !self.group_store.insert(&group)? {
+            return Err(refused("the group could not be made, try again"));
+        }
+        self.view(group)
+    }
+
+    /// Change a group we run. Either the whole change is made or none of it.
+    fn change_owned(
+        &self,
+        id: &[u8; 16],
+        change: impl FnOnce(&mut StoredGroup, u64) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        let me = self.my_spk();
+        let now = unix_now();
+        self.group_store
+            .update(id, |group| {
+                if group.owner_spk != me {
+                    return Err(refused("only the person who made the group can do that"));
+                }
+                if group.state != GroupState::Joined {
+                    return Err(refused("that group is closed"));
+                }
+                let mut next = group.clone();
+                announce(&mut next, &me, now);
+                change(&mut next, now)?;
+                check_members(&next)?;
+                *group = next;
+                Ok(())
+            })?
+            .ok_or_else(no_such_group)?
+    }
+
+    /// Add `contacts` to a group we run.
+    pub fn add_group_members(
+        &self,
+        id: &[u8; 16],
+        contacts: &[&str],
+    ) -> Result<Group, ClientError> {
+        let added = self.rows_for_contacts(contacts, 0, unix_now())?;
+        self.change_owned(id, |group, _| {
+            for mut member in added {
+                member.since = group.version;
+                // Somebody who was taken off and comes back starts afresh.
+                group
+                    .members
+                    .retain(|m| !(m.removed && m.ed25519_spk == member.ed25519_spk));
+                group.members.push(member);
+            }
+            Ok(())
+        })?;
+        self.group(id)
+    }
+
+    /// Take somebody off a group we run. They are told it is over for them,
+    /// and do not get the new list.
+    pub fn remove_group_member(&self, id: &[u8; 16], address: &str) -> Result<Group, ClientError> {
+        let me = self.my_spk();
+        let wanted = canonicalize_address(address);
+        self.change_owned(id, |group, now| {
+            let version = group.version;
+            let member = group
+                .members
+                .iter_mut()
+                .find(|m| !m.removed && Some(&m.address) == wanted.as_ref())
+                .ok_or_else(|| refused(format!("{address} is not in the group")))?;
+            if member.ed25519_spk == me {
+                return Err(refused("you made this group, so close it instead"));
+            }
+            member.removed = true;
+            member.since = version;
+            member.added_at = now;
+            Ok(())
+        })?;
+        self.group(id)
+    }
+
+    /// Rename a group we run.
+    pub fn rename_group(&self, id: &[u8; 16], name: &str) -> Result<Group, ClientError> {
+        let name = checked_name(name)?;
+        self.change_owned(id, |group, _| {
+            group.name = name;
+            Ok(())
+        })?;
+        self.group(id)
+    }
+
+    /// End a group we run, for everyone.
+    pub fn close_group(&self, id: &[u8; 16]) -> Result<(), ClientError> {
+        self.change_owned(id, |group, _| {
+            group.state = GroupState::Closed;
+            let version = group.version;
+            for member in group.members.iter_mut().filter(|m| !m.removed) {
+                member.since = version;
+            }
+            Ok(())
+        })
+    }
+
+    /// Accept an invite.
+    pub fn join_group(&self, id: &[u8; 16]) -> Result<Group, ClientError> {
+        self.group_store
+            .update(id, |group| match group.state {
+                GroupState::Joined => Ok(()),
+                GroupState::Invited => {
+                    group.state = GroupState::Joined;
+                    group.ack_due = true;
+                    Ok(())
+                }
+                _ => Err(refused("that invite is no longer open")),
+            })?
+            .ok_or_else(no_such_group)??;
+        self.group(id)
+    }
+
+    /// Turn an invite down. Nobody is told.
+    pub fn ignore_group(&self, id: &[u8; 16]) -> Result<(), ClientError> {
+        self.group_store
+            .update(id, |group| {
+                if group.state != GroupState::Invited {
+                    return Err(refused("that is not an open invite"));
+                }
+                group.state = GroupState::Ignored;
+                Ok(())
+            })?
+            .ok_or_else(no_such_group)?
+    }
+
+    /// Leave a group somebody else runs. Everyone in it is told.
+    pub fn leave_group(&self, id: &[u8; 16]) -> Result<(), ClientError> {
+        let me = self.my_spk();
+        self.group_store
+            .update(id, |group| {
+                if group.owner_spk == me {
+                    return Err(refused("you made this group, so close it instead"));
+                }
+                if group.state != GroupState::Joined {
+                    return Err(refused("you are not in that group"));
+                }
+                group.state = GroupState::Left;
+                group.ack_due = false;
+                group.ask_due = false;
+                for member in &mut group.members {
+                    if member.ed25519_spk != me && !member.has_left {
+                        member.notice_due = true;
+                        member.last_try_at = 0;
+                    }
+                }
+                Ok(())
+            })?
+            .ok_or_else(no_such_group)?
+    }
+
+    /// Whether we are in any group.
+    pub(crate) fn in_a_group(groups: &[StoredGroup]) -> bool {
+        groups.iter().any(|g| g.state == GroupState::Joined)
+    }
+
+    /// Servers to check for group mail, besides those of our contacts.
+    pub(crate) fn group_zones(&self, groups: &[StoredGroup]) -> Vec<String> {
+        let me = self.my_spk();
+        groups
+            .iter()
+            .flat_map(|g| {
+                g.members.iter().filter(move |m| match g.state {
+                    GroupState::Joined => !m.has_left,
+                    // Only what the sender of the invite can see anyway. Mail
+                    // from the others is still there once we join.
+                    GroupState::Invited => m.ed25519_spk == g.owner_spk,
+                    // Answers to "this group is closed".
+                    GroupState::Closed => g.owner_spk == me && m.acked_version < m.since,
+                    GroupState::Left | GroupState::Ignored => false,
+                })
+            })
+            .filter_map(|m| parse_address(&m.address))
+            .map(|(_, host)| host)
+            .collect()
+    }
+
+    /// Senders whose group mail we read even when they are blocked: whoever
+    /// runs a group we are in, and everyone in a group we run.
+    pub(crate) fn group_peers(&self, groups: &[StoredGroup]) -> HashSet<[u8; 32]> {
+        let me = self.my_spk();
+        let mut peers = HashSet::new();
+        for group in groups {
+            if group.owner_spk == me {
+                peers.extend(group.members.iter().map(|m| m.ed25519_spk));
+            } else if group.state == GroupState::Joined {
+                peers.insert(group.owner_spk);
+            }
+        }
+        peers
+    }
+
+    /// Act on a group message. Local only, so it can safely run before the
+    /// message is marked as seen: running twice changes nothing more.
+    pub(crate) fn open_group_message(&self, mail: &Arrived<'_>) -> Result<Outcome, ClientError> {
+        if mail.sender_spk == self.my_spk() {
+            return Ok(Outcome::Done);
+        }
+        match mail.tag.kind {
+            GroupKind::List => self.open_list(mail),
+            // Sending these comes with group messages.
+            GroupKind::Message => Ok(Outcome::Done),
+            GroupKind::Ack | GroupKind::Ask | GroupKind::Leave => {
+                let me = self.my_spk();
+                let now = unix_now();
+                self.group_store.update(&mail.tag.group_id, |group| {
+                    if group.owner_spk == me {
+                        open_as_owner(group, mail, &me, now);
+                    } else {
+                        open_as_member(group, mail, now);
+                    }
+                })?;
+                Ok(Outcome::Done)
+            }
+        }
+    }
+
+    fn open_list(&self, mail: &Arrived<'_>) -> Result<Outcome, ClientError> {
+        let Some(list) = MemberList::from_bytes(mail.body) else {
+            return Ok(Outcome::Done);
+        };
+        // Nobody but the person who made the group can pass this.
+        if group_id(&mail.sender_spk, &list.nonce) != mail.tag.group_id {
+            return Ok(Outcome::Done);
+        }
+        let Some(stored) = self.group_store.get(&mail.tag.group_id)? else {
+            return self.open_first_list(mail, list);
+        };
+        if mail.blocked && stored.state != GroupState::Joined {
+            return Ok(Outcome::Done);
+        }
+        let me = self.my_spk();
+        let my_x25519 = self.crypto.public_key_bytes();
+        let now = unix_now();
+        let owner_address = find(&stored, &stored.owner_spk).map(|m| m.address.clone());
+        let owner_is_contact = self.is_contact(owner_address.as_deref(), &stored.owner_spk)?;
+        let version = mail.tag.version;
+        self.group_store.update(&mail.tag.group_id, |group| {
+            if list.members.is_empty() {
+                open_last_list(group, list.name, version, now);
+                return;
+            }
+            let Some(mine) = list.members.iter().find(|m| m.ed25519_spk == me) else {
+                return;
+            };
+            let same_owner = list
+                .members
+                .iter()
+                .find(|m| m.ed25519_spk == group.owner_spk)
+                .is_some_and(|m| Some(&m.address) == owner_address.as_ref());
+            if mine.x25519_pk != my_x25519 || !same_owner || version < group.version {
+                return;
+            }
+            let added_again = find(group, &me).is_none_or(|m| mine.since > m.since);
+            match group.state {
+                GroupState::Invited => {}
+                GroupState::Joined => {
+                    // Also for a version we have: our last answer got lost.
+                    group.ack_due = true;
+                    group.ask_due = false;
+                }
+                GroupState::Left | GroupState::Ignored | GroupState::Closed if !added_again => {
+                    if group.state == GroupState::Left {
+                        remind_that_we_left(group, &mail.sender_spk, now);
+                    }
+                    return;
+                }
+                // Removed by somebody we know, who wants us back.
+                GroupState::Closed if owner_is_contact => {
+                    group.state = GroupState::Joined;
+                    group.ack_due = true;
+                }
+                // We walked away or do not know them, so it is our choice.
+                GroupState::Left | GroupState::Ignored | GroupState::Closed => {
+                    group.state = GroupState::Invited;
+                }
+            }
+            if version > group.version {
+                group.version = version;
+                group.name.clone_from(&list.name);
+                group.changed_at = now;
+                group.members = rows_from(list, &group.members, now);
+            }
+        })?;
+        Ok(Outcome::Done)
+    }
+
+    /// The first we hear of a group.
+    fn open_first_list(
+        &self,
+        mail: &Arrived<'_>,
+        list: MemberList,
+    ) -> Result<Outcome, ClientError> {
+        let me = self.my_spk();
+        let invited = list
+            .members
+            .iter()
+            .any(|m| m.ed25519_spk == me && m.x25519_pk == self.crypto.public_key_bytes());
+        let owner = list
+            .members
+            .iter()
+            .find(|m| m.ed25519_spk == mail.sender_spk)
+            .map(|m| m.address.clone());
+        let Some(owner) = owner.filter(|_| invited && !mail.blocked) else {
+            return Ok(Outcome::Done);
+        };
+        let known = self.is_contact(Some(&owner), &mail.sender_spk)?;
+        if !known {
+            match mail.sender_label {
+                Some(label) if label == owner => {}
+                // They signed as somebody else than they put in the list.
+                Some(_) => return Ok(Outcome::Done),
+                // Their address could not be looked up, maybe only just now.
+                None => return Ok(Outcome::Later),
+            }
+        }
+        let now = unix_now();
+        let group = StoredGroup {
+            group_id: mail.tag.group_id,
+            nonce: list.nonce,
+            name: list.name.clone(),
+            owner_spk: mail.sender_spk,
+            version: mail.tag.version,
+            state: if known {
+                GroupState::Joined
+            } else {
+                GroupState::Invited
+            },
+            changed_at: now,
+            ack_due: known,
+            ask_due: false,
+            last_ask_at: 0,
+            members: rows_from(list, &[], now),
+        };
+        // Another check stored it first: let the next one compare versions.
+        Ok(if self.group_store.insert(&group)? {
+            Outcome::Done
+        } else {
+            Outcome::Later
+        })
+    }
+
+    fn is_contact(&self, address: Option<&str>, spk: &[u8; 32]) -> Result<bool, ClientError> {
+        let Some(address) = address else {
+            return Ok(false);
+        };
+        Ok(self
+            .contact_at(address)?
+            .is_some_and(|c| c.ed25519_spk == *spk))
+    }
+
+    /// Whether a group message needs its sender's address looked up. Members
+    /// are known by key, so only the first list does.
+    pub(crate) fn needs_sender_label(&self, tag: &GroupTag) -> bool {
+        tag.kind == GroupKind::List && !matches!(self.group_store.get(&tag.group_id), Ok(Some(_)))
+    }
+
+    /// Send everything groups still have to say: new lists, answers,
+    /// requests and goodbyes. Call it after a change and after each check
+    /// for mail. Without anything to say it costs no network traffic.
+    ///
+    /// `claim_via` are the zones that also tell a person who never answered
+    /// that there is mail, as in [`crate::SendOptions`].
+    ///
+    /// Returns who could not be reached. They are tried again by a call at
+    /// least five minutes later.
+    pub async fn sync_groups(&self, claim_via: &[&str]) -> Result<Vec<GroupFailure>, ClientError> {
+        // Two calls at once would send everything twice.
+        let _turn = self.group_sync.lock().await;
+        let errands = self.group_errands(unix_now())?;
+        let outcomes: Vec<Option<GroupFailure>> = stream::iter(errands)
+            .map(|errand| self.run_errand(errand, claim_via))
+            .buffer_unordered(SEND_CONCURRENCY)
+            .try_collect()
+            .await?;
+        Ok(outcomes.into_iter().flatten().collect())
+    }
+
+    fn group_errands(&self, now: u64) -> Result<Vec<Errand>, ClientError> {
+        let me = self.my_spk();
+        let mut errands = Vec::new();
+        for mut group in self.group_store.list()? {
+            let gave_up =
+                |m: &StoredMember| m.removed && now.abs_diff(m.added_at) >= REPEAT_FOR_SECONDS;
+            if group.members.iter().any(gave_up) {
+                self.group_store.update(&group.group_id, |g| {
+                    g.members.retain(|m| !gave_up(m));
+                })?;
+                group.members.retain(|m| !gave_up(m));
+            }
+            for member in &group.members {
+                if member.ed25519_spk == me {
+                    continue;
+                }
+                let kinds = if group.owner_spk == me {
+                    list_is_due(&group, member, now)
+                        .then_some(GroupKind::List)
+                        .into_iter()
+                        .collect()
+                } else {
+                    answers_due(&group, member, now)
+                };
+                if kinds.is_empty() || self.has_other_keys(member)? {
+                    continue;
+                }
+                let Some((username, domain)) = parse_address(&member.address) else {
+                    continue;
+                };
+                for kind in kinds {
+                    errands.push(Errand {
+                        group_id: group.group_id,
+                        version: group.version,
+                        state: group.state,
+                        to: Contact {
+                            username: username.clone(),
+                            domain: domain.clone(),
+                            x25519_pk: member.x25519_pk,
+                            ed25519_spk: member.ed25519_spk,
+                        },
+                        address: member.address.clone(),
+                        kind,
+                        body: if kind == GroupKind::List {
+                            list_for(&group, member)?
+                        } else {
+                            Vec::new()
+                        },
+                        claim: kind == GroupKind::List
+                            && !member.removed
+                            && member.acked_version < member.since,
+                    });
+                }
+            }
+        }
+        Ok(errands)
+    }
+
+    async fn run_errand(
+        &self,
+        errand: Errand,
+        claim_via: &[&str],
+    ) -> Result<Option<GroupFailure>, ClientError> {
+        let zones = if errand.claim { claim_via } else { &[] };
+        let sent = match self.wrap_for_group(
+            &errand.group_id,
+            errand.version,
+            errand.kind,
+            &errand.body,
+        ) {
+            Ok(payload) => self.publish_group_copy(&errand.to, &payload, zones).await,
+            Err(e) => Err(e),
+        };
+        let now = unix_now();
+        self.group_store.update(&errand.group_id, |group| {
+            if group.version == errand.version && group.state == errand.state {
+                errand.record(group, sent.is_ok(), now);
+            }
+        })?;
+        Ok(sent.err().map(|e| GroupFailure {
+            group_id: errand.group_id,
+            address: errand.address,
+            reason: e.to_string(),
+        }))
+    }
+
+    /// The encrypted part of a group copy, with a fresh message id.
+    fn wrap_for_group(
+        &self,
+        group_id: &[u8; 16],
+        version: u64,
+        kind: GroupKind,
+        body: &[u8],
+    ) -> Result<Vec<u8>, ClientError> {
+        let mut message_id = [0u8; 16];
+        OsRng.fill_bytes(&mut message_id);
+        let tag = GroupTag {
+            group_id: *group_id,
+            kind,
+            version,
+            message_id,
+        };
+        envelope::encode_group(body, &self.my_group_address()?, &tag)
+            .ok_or_else(|| refused("this identity's address is too long for a group"))
+    }
+
+    /// Publish one copy for one person, at the pace of a server.
+    async fn publish_group_copy(
+        &self,
+        to: &Contact,
+        payload: &[u8],
+        claim_via: &[&str],
+    ) -> Result<(), ClientError> {
+        let now = unix_now();
+        let exp = now.saturating_add(MAX_MESSAGE_TTL_SECONDS);
+        let msg_id = self
+            .publish_payload(&self.group_writer, to, payload, now, exp)
+            .await?;
+        // The copy is out. A claim only helps somebody who does not know us
+        // yet to find it, so a zone that refuses one is not a failed copy.
+        self.publish_claims(
+            &self.group_writer,
+            &derive_user_id(&to.x25519_pk),
+            &msg_id,
+            exp,
+            claim_via,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+impl Errand {
+    /// Write down how it went. The group is still the one we sent about.
+    fn record(&self, group: &mut StoredGroup, sent: bool, now: u64) {
+        let Some(member) = find_mut(group, &self.to.ed25519_spk) else {
+            return;
+        };
+        if !sent {
+            member.last_try_at = now;
+            return;
+        }
+        match self.kind {
+            GroupKind::Ack | GroupKind::Ask => {
+                member.last_try_at = 0;
+                if self.kind == GroupKind::Ack {
+                    group.ack_due = false;
+                } else {
+                    group.ask_due = false;
+                    group.last_ask_at = now;
+                }
+            }
+            GroupKind::List | GroupKind::Leave | GroupKind::Message => {
+                member.notice_due = false;
+                member.last_try_at = now;
+            }
+        }
+    }
+}
+
+/// What the person who runs the group sends `member`: the list, or an empty
+/// one if it is over for them.
+fn list_for(group: &StoredGroup, member: &StoredMember) -> Result<Vec<u8>, ClientError> {
+    let mut list = list_of(group);
+    if member.removed || group.state == GroupState::Closed {
+        list.members.clear();
+    }
+    list.to_bytes()
+        .ok_or_else(|| refused("the member list is not valid"))
+}
+
+fn list_is_due(group: &StoredGroup, member: &StoredMember, now: u64) -> bool {
+    if member.notice_due {
+        return waited(member.last_try_at, RETRY_SECONDS, now);
+    }
+    let (wanted, since) = if member.removed {
+        (member.since, member.added_at)
+    } else {
+        (group.version, group.changed_at)
+    };
+    member.acked_version < wanted
+        && now.abs_diff(since) < REPEAT_FOR_SECONDS
+        && waited(member.last_try_at, DAY, now)
+}
+
+/// What somebody who does not run the group has to tell `member`.
+fn answers_due(group: &StoredGroup, member: &StoredMember, now: u64) -> Vec<GroupKind> {
+    if !waited(member.last_try_at, RETRY_SECONDS, now) {
+        return Vec::new();
+    }
+    let to_owner = member.ed25519_spk == group.owner_spk;
+    let mut kinds = Vec::new();
+    if to_owner && group.ack_due {
+        kinds.push(GroupKind::Ack);
+    }
+    if to_owner && group.ask_due && group.state == GroupState::Joined {
+        kinds.push(GroupKind::Ask);
+    }
+    if member.notice_due && group.state == GroupState::Left {
+        kinds.push(GroupKind::Leave);
+    }
+    kinds
+}
+
+/// An `ack`, `ask` or `leave` for a group we run.
+fn open_as_owner(group: &mut StoredGroup, mail: &Arrived<'_>, me: &[u8; 32], now: u64) {
+    let current = group.version;
+    let closed = group.state == GroupState::Closed;
+    let Some(member) = find_mut(group, &mail.sender_spk) else {
+        return;
+    };
+    // Said during an earlier stay in the group.
+    let outdated = mail.tag.version < member.since;
+    let gone = member.removed;
+    match mail.tag.kind {
+        GroupKind::Ask => member.notice_due = true,
+        GroupKind::Ack if !outdated => {
+            member.acked_version = member.acked_version.max(mail.tag.version.min(current));
+            if gone {
+                group.members.retain(|m| m.ed25519_spk != mail.sender_spk);
+            }
+        }
+        // A person we are removing needs no more word from us once they left
+        // by themselves. Their goodbye may be older than the removal.
+        GroupKind::Leave if gone => {
+            group.members.retain(|m| m.ed25519_spk != mail.sender_spk);
+        }
+        GroupKind::Leave if closed => {
+            member.acked_version = current;
+            member.notice_due = false;
+        }
+        GroupKind::Leave if !outdated => {
+            group.members.retain(|m| m.ed25519_spk != mail.sender_spk);
+            announce(group, me, now);
+        }
+        _ => {}
+    }
+}
+
+/// A goodbye from somebody in a group we are in.
+fn open_as_member(group: &mut StoredGroup, mail: &Arrived<'_>, now: u64) {
+    if group.state != GroupState::Joined || mail.sender_spk == group.owner_spk {
+        return;
+    }
+    let newer = mail.tag.version > group.version;
+    let may_ask = waited(group.last_ask_at, REMIND_SECONDS, now);
+    let Some(member) = find_mut(group, &mail.sender_spk) else {
+        return;
+    };
+    if mail.tag.kind == GroupKind::Leave && mail.tag.version >= member.since {
+        member.has_left = true;
+    }
+    if newer && may_ask {
+        group.ask_due = true;
+    }
+}
+
+/// An empty list: we were removed, or the group was closed.
+fn open_last_list(group: &mut StoredGroup, name: String, version: u64, now: u64) {
+    if version < group.version {
+        return;
+    }
+    match group.state {
+        GroupState::Invited if version > group.version => {
+            group.state = GroupState::Ignored;
+            group.version = version;
+        }
+        GroupState::Joined if version > group.version => {
+            group.state = GroupState::Closed;
+            group.version = version;
+            group.name = name;
+            group.changed_at = now;
+            group.ask_due = false;
+            group.ack_due = true;
+        }
+        // Our answer got lost.
+        GroupState::Closed => group.ack_due = true,
+        GroupState::Left => {
+            group.version = version;
+            group.ack_due = true;
+        }
+        GroupState::Invited | GroupState::Joined | GroupState::Ignored => {}
+    }
+}
+
+/// They still send us lists, so our goodbye did not arrive.
+fn remind_that_we_left(group: &mut StoredGroup, spk: &[u8; 32], now: u64) {
+    if let Some(member) = find_mut(group, spk) {
+        if waited(member.last_try_at, REMIND_SECONDS, now) {
+            member.notice_due = true;
+        }
+    }
+}
+
+fn checked_name(name: &str) -> Result<String, ClientError> {
+    clean_group_name(name).ok_or_else(|| {
+        refused(format!(
+            "a group name needs 1 to {MAX_GROUP_NAME_CHARS} characters"
+        ))
+    })
+}
+
+fn check_members(group: &StoredGroup) -> Result<(), ClientError> {
+    let mut keys = HashSet::new();
+    let mut count = 0;
+    for member in group.members.iter().filter(|m| !m.removed) {
+        count += 1;
+        if !keys.insert(member.ed25519_spk) {
+            return Err(refused(format!(
+                "{} is already in the group",
+                member.address
+            )));
+        }
+    }
+    if count > MAX_GROUP_MEMBERS {
+        return Err(refused(format!(
+            "a group can have at most {MAX_GROUP_MEMBERS} people, you included"
+        )));
+    }
+    // Anything else a reader would refuse.
+    list_of(group)
+        .to_bytes()
+        .map(|_| ())
+        .ok_or_else(|| refused("somebody is in the group twice"))
+}
+
+#[cfg(test)]
+#[path = "groups_tests.rs"]
+mod tests;

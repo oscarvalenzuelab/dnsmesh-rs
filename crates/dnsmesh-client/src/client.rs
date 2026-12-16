@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 use dnsmesh_core::crypto::{derive_user_id, DmpCrypto, STORAGE_KEY_LEN};
 use dnsmesh_net::{DnsRecordReader, DnsRecordWriter};
-use dnsmesh_storage::{ContactStore, IntroQueue, OpenedDb, PrekeyStore, ReplayCache};
+use dnsmesh_storage::{ContactStore, GroupStore, IntroQueue, OpenedDb, PrekeyStore, ReplayCache};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;
+use crate::paced::PacedWriter;
 
 /// Configuration handed to [`DmpClient::new`].
 ///
@@ -88,6 +89,12 @@ pub struct DmpClient {
     /// trust/block`. Same sqlite file as the other stores when
     /// `db_path` is `Some`.
     pub(crate) intro_queue: IntroQueue,
+    /// Group chats and their members. Same sqlite file as the other stores.
+    pub(crate) group_store: GroupStore,
+    /// `writer` at a pace servers accept. Everything groups send uses it.
+    pub(crate) group_writer: PacedWriter,
+    /// Held while `sync_groups` runs.
+    pub(crate) group_sync: tokio::sync::Mutex<()>,
     /// Per-config opt-in for the rotation-chain walking on receive
     /// verify failures (and the symmetric revocation cross-check on
     /// pinned-key successes). Off by default — the wire format for
@@ -140,7 +147,7 @@ impl DmpClient {
         // The sqlite file is SQLCipher-encrypted under a key derived from
         // this identity's passphrase, so it is only readable while the
         // identity is unlocked. Held in a Zeroizing wrapper and dropped as
-        // soon as the four connections are open.
+        // soon as the connections are open.
         let storage_key = crypto.derive_storage_key();
 
         // PrekeyStore + ContactStore each take their own Connection, so we
@@ -163,6 +170,10 @@ impl DmpClient {
             Some(path) => IntroQueue::new(OpenedDb::open(path, storage_key.as_ref())?),
             None => IntroQueue::new(OpenedDb::open_in_memory(storage_key.as_ref())?),
         };
+        let group_store = match &config.db_path {
+            Some(path) => GroupStore::new(OpenedDb::open(path, storage_key.as_ref())?),
+            None => GroupStore::new(OpenedDb::open_in_memory(storage_key.as_ref())?),
+        };
         drop(storage_key);
 
         let client = Self {
@@ -170,12 +181,15 @@ impl DmpClient {
             domain: config.domain,
             crypto,
             user_id,
+            group_writer: PacedWriter::new(config.writer.clone()),
             writer: config.writer,
             reader: config.reader,
             prekeys,
             contacts,
             replay_cache,
             intro_queue,
+            group_store,
+            group_sync: tokio::sync::Mutex::new(()),
             rotation_chain_enabled: config.rotation_chain_enabled,
         };
         client.canonicalize_stored_contacts()?;

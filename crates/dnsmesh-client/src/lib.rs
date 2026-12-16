@@ -11,8 +11,8 @@ pub mod claim;
 pub mod client;
 pub mod contacts;
 pub mod error;
+pub mod groups;
 pub mod intro;
-#[allow(dead_code)]
 pub(crate) mod paced;
 pub mod publish;
 pub mod receive;
@@ -25,6 +25,7 @@ pub use claim::{ClaimFailure, ClaimSend, SendOptions};
 pub use client::{DmpClient, DmpClientConfig};
 pub use contacts::Contact;
 pub use error::ClientError;
+pub use groups::{Group, GroupFailure, GroupMember};
 pub use intro::DeliveredIntro;
 pub use receive::InboxMessage;
 pub use rotate::{
@@ -33,7 +34,7 @@ pub use rotate::{
 pub use unpublish::UnpublishReport;
 // Re-export PendingIntro so CLI / FFI consumers don't have to take a
 // direct dnsmesh-storage dep just to render `dnsmesh intro list`.
-pub use dnsmesh_storage::PendingIntro;
+pub use dnsmesh_storage::{GroupState, PendingIntro};
 
 /// Crate version.
 #[must_use]
