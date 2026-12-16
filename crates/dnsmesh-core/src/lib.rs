@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod ed25519_points;
 pub mod envelope;
 pub mod erasure;
+pub mod group;
 pub mod heartbeat;
 pub mod identity;
 pub mod manifest;

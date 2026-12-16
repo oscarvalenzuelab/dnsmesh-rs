@@ -32,6 +32,11 @@
 
 use std::collections::BTreeMap;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use base64::Engine as _;
+
+use crate::group::{GroupKind, GroupTag, MAX_GROUP_VERSION};
+
 /// 6-byte magic that marks the start of a DMPv2 envelope inside the
 /// AEAD plaintext.
 pub const DMPV2_PREFIX: &[u8; 6] = b"DMPV2:";
@@ -192,36 +197,108 @@ pub fn encode(body: &[u8], sender_addr: Option<&str>) -> Vec<u8> {
 /// populating any user-visible sender label.
 #[must_use]
 pub fn decode(plaintext: &[u8]) -> (Vec<u8>, Option<String>) {
-    if !plaintext.starts_with(DMPV2_PREFIX) {
-        return (plaintext.to_vec(), None);
+    let opened = open(plaintext);
+    (opened.body, opened.from)
+}
+
+/// A decrypted plaintext split by [`open`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    pub body: Vec<u8>,
+    /// Claimed sender address. Canonical, NOT yet verified.
+    pub from: Option<String>,
+    pub group: GroupField,
+}
+
+/// The group part of a header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupField {
+    /// A private message.
+    None,
+    /// Says it belongs to a group, but the fields are missing or malformed.
+    /// It must never be shown as a private message.
+    Invalid,
+    Tag(GroupTag),
+}
+
+/// Header keys of a [`GroupTag`]: group id, kind, message id, version.
+const GROUP_KEYS: [&str; 4] = ["g", "gk", "gm", "gv"];
+
+/// Wrap `body` for a group.
+///
+/// `None` if `sender_addr` is not an address or the header would be longer
+/// than [`MAX_HEADER_BYTES`]. Unlike [`encode`] this never falls back to the
+/// bare body, because a copy without its tag would read as a private message.
+#[must_use]
+pub fn encode_group(body: &[u8], sender_addr: &str, tag: &GroupTag) -> Option<Vec<u8>> {
+    if tag.version > MAX_GROUP_VERSION {
+        return None;
     }
-    let rest = &plaintext[DMPV2_PREFIX.len()..];
+    let mut header: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
+    header.insert("from", canonicalize_address(sender_addr)?.into());
+    header.insert("g", B64.encode(tag.group_id).into());
+    header.insert("gk", tag.kind.as_str().into());
+    header.insert("gm", B64.encode(tag.message_id).into());
+    header.insert("gv", tag.version.into());
+    let header = serde_json::to_vec(&header).ok()?;
+    if header.len() > MAX_HEADER_BYTES {
+        return None;
+    }
+    let mut out = DMPV2_PREFIX.to_vec();
+    out.extend_from_slice(&header);
+    out.push(b'\n');
+    out.extend_from_slice(body);
+    Some(out)
+}
+
+fn parse_group(header: &serde_json::Map<String, serde_json::Value>) -> GroupField {
+    if !GROUP_KEYS.iter().any(|key| header.contains_key(*key)) {
+        return GroupField::None;
+    }
+    let id = |key: &str| -> Option<[u8; 16]> {
+        B64.decode(header.get(key)?.as_str()?).ok()?.try_into().ok()
+    };
+    let tag = || {
+        Some(GroupTag {
+            group_id: id("g")?,
+            kind: GroupKind::parse(header.get("gk")?.as_str()?)?,
+            version: header
+                .get("gv")?
+                .as_u64()
+                .filter(|v| *v <= MAX_GROUP_VERSION)?,
+            message_id: id("gm")?,
+        })
+    };
+    tag().map_or(GroupField::Invalid, GroupField::Tag)
+}
+
+/// Split a decrypted plaintext into its body, claimed sender and group tag.
+/// The rules for what counts as an envelope are those of [`decode`].
+#[must_use]
+pub fn open(plaintext: &[u8]) -> Opened {
+    let bare = || Opened {
+        body: plaintext.to_vec(),
+        from: None,
+        group: GroupField::None,
+    };
+    let Some(rest) = plaintext.strip_prefix(DMPV2_PREFIX) else {
+        return bare();
+    };
     let scan_limit = (MAX_HEADER_BYTES + 1).min(rest.len());
     let Some(nl_offset) = rest[..scan_limit].iter().position(|b| *b == b'\n') else {
-        return (plaintext.to_vec(), None);
+        return bare();
     };
-    let header_bytes = &rest[..nl_offset];
-    let Ok(header_str) = std::str::from_utf8(header_bytes) else {
-        return (plaintext.to_vec(), None);
+    let Ok(serde_json::Value::Object(header)) = serde_json::from_slice(&rest[..nl_offset]) else {
+        return bare();
     };
-    let parsed: serde_json::Value = match serde_json::from_str(header_str) {
-        Ok(v) => v,
-        Err(_) => return (plaintext.to_vec(), None),
-    };
-    let serde_json::Value::Object(map) = parsed else {
-        return (plaintext.to_vec(), None);
-    };
-    let body = rest[nl_offset + 1..].to_vec();
-    let Some(raw_from) = map.get("from") else {
-        return (body, None);
-    };
-    let Some(raw_from_str) = raw_from.as_str() else {
-        return (body, None);
-    };
-    let Some(canonical) = canonicalize_address(raw_from_str) else {
-        return (body, None);
-    };
-    (body, Some(canonical))
+    Opened {
+        body: rest[nl_offset + 1..].to_vec(),
+        from: header
+            .get("from")
+            .and_then(serde_json::Value::as_str)
+            .and_then(canonicalize_address),
+        group: parse_group(&header),
+    }
 }
 
 /// Serialize a single-string-field object to bytes with sorted keys
@@ -550,5 +627,91 @@ mod tests {
         let (body, sender) = decode(&legacy);
         assert_eq!(body, copy);
         assert_eq!(sender, None);
+    }
+
+    fn tag(kind: GroupKind) -> GroupTag {
+        GroupTag {
+            group_id: [0xAB; 16],
+            kind,
+            version: 7,
+            message_id: [0xCD; 16],
+        }
+    }
+
+    #[test]
+    fn group_tags_round_trip() {
+        for kind in [
+            GroupKind::Message,
+            GroupKind::List,
+            GroupKind::Ack,
+            GroupKind::Ask,
+            GroupKind::Leave,
+        ] {
+            let wire = encode_group(b"hi\nthere", "Alice@Mesh.Local", &tag(kind)).unwrap();
+            let opened = open(&wire);
+            assert_eq!(opened.body, b"hi\nthere");
+            assert_eq!(opened.from.as_deref(), Some("alice@mesh.local"));
+            assert_eq!(opened.group, GroupField::Tag(tag(kind)));
+        }
+    }
+
+    #[test]
+    fn group_header_layout_is_fixed() {
+        let wire = encode_group(b"hi", "alice@mesh.local", &tag(GroupKind::Message)).unwrap();
+        assert_eq!(
+            String::from_utf8(wire).unwrap(),
+            "DMPV2:{\"from\":\"alice@mesh.local\",\"g\":\"q6urq6urq6urq6urq6urqw\",\
+             \"gk\":\"msg\",\"gm\":\"zc3Nzc3Nzc3Nzc3Nzc3NzQ\",\"gv\":7}\nhi"
+        );
+    }
+
+    #[test]
+    fn group_header_that_is_too_long_is_refused() {
+        let address = |label: usize| {
+            format!(
+                "{}@{}.{}.example",
+                "a".repeat(64),
+                "b".repeat(63),
+                "c".repeat(label)
+            )
+        };
+        let wire = encode_group(b"hi", &address(15), &tag(GroupKind::Leave)).unwrap();
+        assert!(matches!(open(&wire).group, GroupField::Tag(_)));
+        assert_eq!(
+            encode_group(b"hi", &address(63), &tag(GroupKind::Leave)),
+            None
+        );
+        assert_eq!(
+            encode_group(b"hi", "not an address", &tag(GroupKind::Leave)),
+            None
+        );
+    }
+
+    /// A damaged tag must not turn a group message into a private one.
+    #[test]
+    fn damaged_group_tags_are_invalid_and_absent_ones_are_none() {
+        let good = "\"g\":\"q6urq6urq6urq6urq6urqw\",\"gk\":\"msg\",\
+                    \"gm\":\"zc3Nzc3Nzc3Nzc3Nzc3NzQ\",\"gv\":7";
+        let group = |fields: &str| open(format!("DMPV2:{{{fields}}}\nhi").as_bytes());
+        assert!(matches!(group(good).group, GroupField::Tag(_)));
+        for (from, to) in [
+            ("\"g\":", "\"x\":"),
+            ("\"gk\":", "\"x\":"),
+            ("\"gm\":", "\"x\":"),
+            ("\"gv\":", "\"x\":"),
+            ("q6ur", ""),
+            ("zc3N", "!!!!"),
+            ("msg", "shout"),
+            (":7", ":-7"),
+            (":7", ":\"7\""),
+            (":7", ":9007199254740992"),
+        ] {
+            let opened = group(&good.replacen(from, to, 1));
+            assert_eq!(opened.group, GroupField::Invalid, "{from} -> {to}");
+            assert_eq!(opened.body, b"hi");
+        }
+        let plain = encode(b"hi", Some("alice@mesh.local"));
+        assert_eq!(open(&plain).group, GroupField::None);
+        assert_eq!(open(b"hi").group, GroupField::None);
     }
 }
