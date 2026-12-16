@@ -161,13 +161,6 @@ impl HostState {
     fn is_unresponsive(&self) -> bool {
         self.health.lock().unresponsive
     }
-
-    fn last_failure_age(&self) -> Duration {
-        self.health
-            .lock()
-            .last_failure
-            .map_or(Duration::MAX, |ts| ts.elapsed())
-    }
 }
 
 /// A [`DnsRecordReader`] that fans a query across multiple upstream resolvers.
@@ -269,84 +262,27 @@ impl ResolverPool {
         self.states.is_empty()
     }
 
-    /// Split the hosts into those worth asking now, best first, and those to
-    /// leave alone because they recently did not reply.
-    fn host_tiers(&self) -> [Vec<Arc<HostState>>; 2] {
-        let cooldown = self.config.cooldown;
-        let threshold = self.config.failure_threshold;
-        let mut preferred: Vec<Arc<HostState>> = Vec::new();
-        let mut deferred: Vec<Arc<HostState>> = Vec::new();
+    /// Hosts grouped in the order they should be asked: the best healthy host,
+    /// the other healthy hosts, those demoted for an unhelpful reply, and last
+    /// those that recently did not reply.
+    fn batches(&self) -> [Vec<Arc<HostState>>; 4] {
+        let mut batches = [const { Vec::new() }; 4];
         for state in &self.states {
-            if state.is_cooled_down(threshold, cooldown) {
-                deferred.push(Arc::clone(state));
-            } else {
-                preferred.push(Arc::clone(state));
-            }
+            let cooling = state.is_cooled_down(self.config.failure_threshold, self.config.cooldown);
+            let batch = match (cooling, state.is_unresponsive()) {
+                (false, _) if batches[0].is_empty() => 0,
+                (false, _) => 1,
+                (true, false) => 2,
+                (true, true) => SILENT_BATCH,
+            };
+            batches[batch].push(Arc::clone(state));
         }
-        // Within deferred tier, oldest-failure-first: most likely recovered.
-        deferred.sort_by_key(|s| std::cmp::Reverse(s.last_failure_age()));
-        let (silent, demoted) = deferred
-            .into_iter()
-            .partition::<Vec<_>, _>(|s| s.is_unresponsive());
-        preferred.extend(demoted);
-        [preferred, silent]
+        batches
     }
 }
 
-/// What one tier of hosts had to say about a name.
-enum TierOutcome {
-    Found(Vec<String>),
-    /// At least one host answered, and none had the record.
-    NotFound,
-    /// No host in the tier gave an answer.
-    Unreachable,
-}
-
-/// Ask the first host alone, then every other host in the tier at once.
-async fn query_tier(hosts: &[Arc<HostState>], name: &str) -> Result<TierOutcome, NetError> {
-    let Some((first, rest)) = hosts.split_first() else {
-        return Ok(TierOutcome::Unreachable);
-    };
-    let mut not_found: Vec<&HostState> = Vec::new();
-    for batch in [std::slice::from_ref(first), rest] {
-        let mut pending: FuturesUnordered<_> = batch
-            .iter()
-            .map(|state| async move { (state.as_ref(), query_one(state, name).await) })
-            .collect();
-        while let Some((state, outcome)) = pending.next().await {
-            match outcome {
-                HostOutcome::Found(values) => {
-                    state.record_success();
-                    // Oracle rule: any earlier "not found" is now an oracle failure.
-                    for buf in &not_found {
-                        buf.record_failure(Failure::BadReply);
-                    }
-                    return Ok(TierOutcome::Found(values));
-                }
-                HostOutcome::NotFound => not_found.push(state),
-                HostOutcome::Failed(failure) => state.record_failure(failure),
-                HostOutcome::BadName(reason) => {
-                    // Caller bug — surface eagerly, don't try the rest of the pool.
-                    return Err(NetError::InvalidName {
-                        name: name.to_string(),
-                        reason,
-                    });
-                }
-            }
-        }
-    }
-    if not_found.is_empty() {
-        return Ok(TierOutcome::Unreachable);
-    }
-    // A genuinely-absent name is a HEALTHY answer for each not-found host:
-    // clear their failure streaks so an old transient transport failure doesn't
-    // shadow good behavior forever. No demotions (the oracle rule didn't fire —
-    // nobody disproved them).
-    for state in not_found {
-        state.record_success();
-    }
-    Ok(TierOutcome::NotFound)
-}
+/// Index in [`ResolverPool::batches`] of the hosts that recently did not reply.
+const SILENT_BATCH: usize = 3;
 
 /// Outcome of one upstream's attempt at a query, before the oracle rule fires.
 enum HostOutcome {
@@ -376,15 +312,46 @@ impl DnsRecordReader for ResolverPool {
             });
         }
 
-        // A host that recently did not reply is only consulted when no other host
-        // answered. Waiting on it for every absent name costs its full timeout
-        // each time, and most mailbox slots are absent.
-        for tier in self.host_tiers() {
-            match query_tier(&tier, name).await? {
-                TierOutcome::Found(values) => return Ok(Some(values)),
-                TierOutcome::NotFound => return Ok(None),
-                TierOutcome::Unreachable => {}
+        let batches = self.batches();
+        let mut not_found: Vec<&HostState> = Vec::new();
+        for (index, batch) in batches.iter().enumerate() {
+            // Waiting on a silent host for every absent name costs its full
+            // timeout each time, and most mailbox slots are absent.
+            if index == SILENT_BATCH && !not_found.is_empty() {
+                break;
             }
+            let mut pending: FuturesUnordered<_> = batch
+                .iter()
+                .map(|state| async move { (state.as_ref(), query_one(state, name).await) })
+                .collect();
+            while let Some((state, outcome)) = pending.next().await {
+                match outcome {
+                    HostOutcome::Found(values) => {
+                        state.record_success();
+                        // Oracle rule: any earlier "not found" is now an oracle failure.
+                        for buf in &not_found {
+                            buf.record_failure(Failure::BadReply);
+                        }
+                        return Ok(Some(values));
+                    }
+                    HostOutcome::NotFound => not_found.push(state),
+                    HostOutcome::Failed(failure) => state.record_failure(failure),
+                    HostOutcome::BadName(reason) => {
+                        // Caller bug — surface eagerly, don't try the rest of the pool.
+                        return Err(NetError::InvalidName {
+                            name: name.to_string(),
+                            reason,
+                        });
+                    }
+                }
+            }
+        }
+        // Everyone asked said "not found". A genuinely-absent name is a HEALTHY
+        // answer for each not-found host: clear their failure streaks so an old
+        // transient transport failure doesn't shadow good behavior forever. No
+        // demotions (the oracle rule didn't fire — nobody disproved them).
+        for state in not_found {
+            state.record_success();
         }
         Ok(None)
     }
@@ -623,6 +590,17 @@ mod tests {
         let pool = pool_of(vec![a, b]);
         pool.states[1].record_failure(Failure::BadReply);
         assert!(pool.query_txt_record(NAME).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn demoted_host_does_not_race_the_healthy_ones() {
+        let (a, _) = fake_host(Reply::Nxdomain).await;
+        let (b, _) = fake_host(Reply::SlowTxt).await;
+        let (c, c_hits) = fake_host(Reply::Txt).await;
+        let pool = pool_of(vec![a, b, c]);
+        pool.states[2].record_failure(Failure::BadReply);
+        assert!(pool.query_txt_record(NAME).await.unwrap().is_some());
+        assert_eq!(c_hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

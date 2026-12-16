@@ -1402,7 +1402,7 @@ async fn slot_walks_survive_lookups_finishing_out_of_order() {
     use async_trait::async_trait;
     use dnsmesh_net::NetError;
 
-    /// Makes the first nine lookups after a reset finish long after the rest.
+    /// Makes the first nine lookups after a reset much slower than later ones.
     struct SlowStartReader {
         store: Arc<InMemoryDnsStore>,
         calls: AtomicUsize,
