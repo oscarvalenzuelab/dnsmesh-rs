@@ -6,8 +6,8 @@
 //! "did I get records back?" not a taxonomy of DNS failure modes.
 //!
 //! [`ResolverPool`] asks the highest-priority upstream first and, if that one has
-//! no record, asks the rest at the same time. A failing host loses priority until
-//! its cooldown elapses. It is still asked, because a host that refuses one zone
+//! no record, asks the other healthy ones at the same time. A failing host goes
+//! after those until its cooldown elapses. It is still asked, because a host that refuses one zone
 //! or lacks one record may be the only one serving another. Only a host that did
 //! not reply at all is skipped, and only while some other host gives an answer.
 //!
@@ -165,8 +165,8 @@ impl HostState {
 
 /// A [`DnsRecordReader`] that fans a query across multiple upstream resolvers.
 ///
-/// The first host in insertion order is asked alone, so a record it holds costs
-/// one query. If it has nothing, the remaining hosts are asked concurrently and
+/// The first healthy host in insertion order is asked alone, so a record it holds costs
+/// one query. If it has nothing, the other healthy hosts are asked concurrently and
 /// the first non-empty TXT answer wins. Hosts that recently failed go last, and
 /// those that did not reply at all are skipped until their cooldown elapses,
 /// unless no other host gives an answer.
@@ -346,8 +346,8 @@ impl DnsRecordReader for ResolverPool {
                 }
             }
         }
-        // Everyone asked said "not found". A genuinely-absent name is a HEALTHY
-        // answer for each not-found host: clear their failure streaks so an old
+        // Nobody had the record. A genuinely-absent name is a HEALTHY answer for
+        // each not-found host: clear their failure streaks so an old
         // transient transport failure doesn't shadow good behavior forever. No
         // demotions (the oracle rule didn't fire — nobody disproved them).
         for state in not_found {
@@ -393,8 +393,8 @@ fn classify_error(err: &HickoryNetError) -> HostOutcome {
     // - `DomainNameTooLong` / label-syntax errors — caller-supplied name is
     //   malformed; surface as `BadName` so we don't poison resolver health on
     //   a typo.
-    // - Any other DNS-level error (REFUSED, SERVFAIL) — the host is up but did
-    //   not help with this name.
+    // - Any other reply (REFUSED, SERVFAIL, truncated, undecodable) — the host is
+    //   up but did not help with this name.
     // - Everything else — transport-level fault.
     match err {
         HickoryNetError::Dns(DnsError::NoRecordsFound(_)) => HostOutcome::NotFound,
@@ -404,7 +404,10 @@ fn classify_error(err: &HickoryNetError) -> HostOutcome {
             )
             | ProtoError::CharacterDataTooLong { .. },
         ) => HostOutcome::BadName(err.to_string()),
-        HickoryNetError::Dns(_) => HostOutcome::Failed(Failure::BadReply),
+        HickoryNetError::Dns(_)
+        | HickoryNetError::Proto(_)
+        | HickoryNetError::Truncated
+        | HickoryNetError::ForeignClassRecord => HostOutcome::Failed(Failure::BadReply),
         _ => HostOutcome::Failed(Failure::NoReply),
     }
 }
@@ -567,6 +570,8 @@ mod tests {
         );
         // Only the hosts that were proved wrong are demoted.
         assert_eq!(failures(&pool), [1, 1, 0, 0]);
+        // They did reply, so they must not be skipped for other names.
+        assert!(pool.states.iter().all(|s| !s.is_unresponsive()));
     }
 
     #[tokio::test]
