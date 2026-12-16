@@ -296,7 +296,10 @@ mod tests {
             domain: "mesh.local",
         })
         .unwrap();
-        let got = s.get_contact("alice", "mesh.local").unwrap().expect("contact present");
+        let got = s
+            .get_contact("alice", "mesh.local")
+            .unwrap()
+            .expect("contact present");
         assert_eq!(got.username, "alice");
         assert_eq!(got.x25519_pk, pk(1));
         assert_eq!(got.ed25519_spk, spk(2));

@@ -35,32 +35,17 @@ mod tests {
 
         super::runner().run(&mut conn).unwrap();
 
-        let rows: Vec<(String, String, Vec<u8>, Vec<u8>, i64, i64)> = conn
+        let rows: Vec<String> = conn
             .prepare(
-                "SELECT username, domain, x25519_pk, ed25519_spk, first_seen_ts, \
-                 require_signing_key FROM contacts ORDER BY username",
+                "SELECT concat_ws('|', username, domain, hex(x25519_pk), hex(ed25519_spk), \
+                 first_seen_ts, require_signing_key) FROM contacts ORDER BY username",
             )
             .unwrap()
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })
+            .query_map([], |r| r.get(0))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(
-            rows,
-            [
-                ("ana".into(), "a.zone".into(), vec![1], vec![2], 111, 1),
-                ("bob".into(), String::new(), vec![3], vec![4], 222, 0),
-            ]
-        );
+        assert_eq!(rows, ["ana|a.zone|01|02|111|1", "bob||03|04|222|0"]);
         // The same username in another zone is now a second row.
         conn.execute_batch(
             "INSERT INTO contacts (username, x25519_pk, ed25519_spk, first_seen_ts, domain) \

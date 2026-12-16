@@ -36,7 +36,6 @@ use dnsmesh_storage::NewIntro;
 
 use crate::addressing::{slot_domain, slot_for_msg_id, DEFAULT_TTL_SECONDS};
 use crate::client::DmpClient;
-use crate::contacts::Contact;
 use crate::error::ClientError;
 use crate::receive::{query_slots, InboxMessage};
 
