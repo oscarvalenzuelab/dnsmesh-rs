@@ -1274,3 +1274,38 @@ async fn a_goodbye_from_somebody_who_is_out_changes_nothing() {
     let group = only_group(&ana);
     assert_eq!((group.version, names(&group)), (3, vec!["ana", "kim"]));
 }
+
+/// Bob and kim only know each other from the group.
+#[tokio::test(start_paused = true)]
+async fn a_blocked_member_is_heard_when_leaving_and_not_in_private() {
+    let server = Arc::new(Server::default());
+    let ana = person("ana", &server).await;
+    let bob = person("bob", &server).await;
+    let kim = person("kim", &server).await;
+    pin(&ana, &bob).await;
+    pin(&ana, &kim).await;
+    pin(&kim, &bob).await;
+    let id = ana.create_group("Club", &["bob", "kim"]).unwrap().id;
+    sync(&ana).await;
+    for person in [&bob, &kim] {
+        check(person).await;
+        person.join_group(&id).unwrap();
+    }
+    kim.send_message("bob", b"hi").await.unwrap();
+    check(&bob).await;
+    let intro = bob.list_intros().await.unwrap().pop().unwrap();
+    assert!(bob.block_intro(intro.intro_id, "").await.unwrap());
+    kim.leave_group(&id).unwrap();
+    sync(&kim).await;
+    check(&bob).await;
+    assert!(only_group(&bob).members[2].has_left);
+
+    // Out of the group bob has no contacts and no group, and takes messages
+    // from everyone, except from somebody he blocked.
+    bob.leave_group(&id).unwrap();
+    kim.send_message("bob", b"still there?").await.unwrap();
+    ana.send_message("bob", b"bye").await.unwrap();
+    let seen: Vec<_> = check(&bob).await.into_iter().map(|m| m.plaintext).collect();
+    assert_eq!(seen, [b"bye"]);
+    assert!(bob.list_intros().await.unwrap().is_empty());
+}

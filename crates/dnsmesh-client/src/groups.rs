@@ -541,19 +541,15 @@ impl DmpClient {
             .collect()
     }
 
-    /// Senders whose group mail we read even when they are blocked: whoever
-    /// runs a group we are in, and everyone in a group we run.
+    /// Senders whose group mail we read even when they are blocked: everyone
+    /// in a group we are in or run.
     pub(crate) fn group_peers(&self, groups: &[StoredGroup]) -> HashSet<[u8; 32]> {
         let me = self.my_spk();
-        let mut peers = HashSet::new();
-        for group in groups {
-            if group.owner_spk == me {
-                peers.extend(group.members.iter().map(|m| m.ed25519_spk));
-            } else if group.state == GroupState::Joined {
-                peers.insert(group.owner_spk);
-            }
-        }
-        peers
+        groups
+            .iter()
+            .filter(|g| g.owner_spk == me || g.state == GroupState::Joined)
+            .flat_map(|g| g.members.iter().map(|m| m.ed25519_spk))
+            .collect()
     }
 
     /// Act on a group message. Local only, so it can safely run before the

@@ -331,7 +331,7 @@ impl DmpClient {
         self.replay_cache
             .record(&manifest.sender_spk, &manifest.msg_id, Some(manifest.exp))?;
         self.retire_prekey(manifest.prekey_id);
-        if group != GroupField::None {
+        if group != GroupField::None || standing.blocked {
             return Ok(true);
         }
         if standing.quarantine {
