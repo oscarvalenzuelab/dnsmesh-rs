@@ -38,7 +38,7 @@ use crate::addressing::{slot_domain, slot_for_msg_id, DEFAULT_TTL_SECONDS};
 use crate::client::DmpClient;
 use crate::contacts::Contact;
 use crate::error::ClientError;
-use crate::receive::InboxMessage;
+use crate::receive::{query_slots, InboxMessage};
 
 /// Acceptable clock skew when verifying inbound claim freshness. Matches
 /// the Python default in `dmp/core/claim.py` (60 seconds).
@@ -248,16 +248,17 @@ impl DmpClient {
         let pinned: HashSet<[u8; 32]> = listed.iter().map(|c| c.ed25519_spk).collect();
         let tofu_mode = pinned.is_empty();
 
+        let names = (0..=MAX_SLOT)
+            .map(|slot| claim_rrset_name(&self.user_id, slot, provider_zone))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| ClientError::InvalidConfig(format!("claim_rrset_name: {e}")))?;
+        let answers = query_slots(&self.reader, names).await?;
+
         let now = unix_now();
         let mut delivered: Vec<InboxMessage> = Vec::new();
 
-        for slot in 0..=MAX_SLOT {
-            let claim_name = claim_rrset_name(&self.user_id, slot, provider_zone)
-                .map_err(|e| ClientError::InvalidConfig(format!("claim_rrset_name: {e}")))?;
-            let Some(records) = self.reader.query_txt_record(&claim_name).await? else {
-                continue;
-            };
-            for record in &records {
+        for (slot, records) in (0..=MAX_SLOT).zip(answers) {
+            for record in &records.unwrap_or_default() {
                 let Some(claim) =
                     ClaimRecord::parse_and_verify(record, Some(now), CLAIM_TS_SKEW_SECONDS)
                 else {

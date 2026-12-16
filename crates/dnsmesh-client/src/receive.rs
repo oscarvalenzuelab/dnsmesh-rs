@@ -25,6 +25,7 @@
 //!   property.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -36,7 +37,9 @@ use dnsmesh_core::erasure;
 use dnsmesh_core::manifest::{SlotManifest, NO_PREKEY};
 use dnsmesh_core::message::DMPMessage;
 use dnsmesh_core::prekeys::prekey_rrset_name;
+use dnsmesh_net::DnsRecordReader;
 use dnsmesh_storage::NewIntro;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 
 use crate::addressing::{chunk_domain, msg_key, slot_domain, SLOT_COUNT};
 use crate::client::DmpClient;
@@ -79,6 +82,32 @@ pub struct InboxMessage {
 fn parse_chunk_txt(record: &str) -> Option<Vec<u8>> {
     let payload = record.strip_prefix(CHUNK_TXT_PREFIX)?;
     B64.decode(payload).ok()
+}
+
+/// How many slot names to look up at once. One zone's mailbox: enough to make
+/// a walk take about as long as its slowest lookup, without bursting every
+/// pinned contact's zone at the resolvers together.
+const SLOT_QUERY_CONCURRENCY: usize = 10;
+
+/// TXT answer for one slot name, `None` when the slot is empty.
+type SlotAnswer = Option<Vec<String>>;
+
+/// Look up every name concurrently and return the answers in the order the
+/// names were given, so callers process records exactly as a one-at-a-time
+/// walk would.
+pub(crate) async fn query_slots(
+    reader: &Arc<dyn DnsRecordReader>,
+    names: Vec<String>,
+) -> Result<Vec<SlotAnswer>, ClientError> {
+    let answers = stream::iter(names)
+        .map(|name| {
+            let reader = Arc::clone(reader);
+            async move { reader.query_txt_record(&name).await }
+        })
+        .buffered(SLOT_QUERY_CONCURRENCY)
+        .try_collect()
+        .await?;
+    Ok(answers)
 }
 
 fn unix_now() -> u64 {
@@ -136,16 +165,21 @@ impl DmpClient {
             }
         }
 
+        // Only the lookups run concurrently. Records are still handled one by
+        // one below, because delivery writes the replay cache and consumes
+        // prekeys.
+        let names = zones
+            .iter()
+            .flat_map(|zone| (0..SLOT_COUNT).map(|slot| slot_domain(&self.user_id, slot, zone)))
+            .collect();
+        let answers = query_slots(&self.reader, names).await?;
+
         let mut results: Vec<InboxMessage> = Vec::new();
         let now = unix_now();
 
-        for zone in &zones {
-            for slot in 0..SLOT_COUNT {
-                let slot_name = slot_domain(&self.user_id, slot, zone);
-                let Some(records) = self.reader.query_txt_record(&slot_name).await? else {
-                    continue;
-                };
-                for record in &records {
+        for (zone, slots) in zones.iter().zip(answers.chunks(SLOT_COUNT as usize)) {
+            for records in slots.iter().flatten() {
+                for record in records {
                     let Some((manifest, _sig)) = SlotManifest::parse_and_verify(record) else {
                         continue;
                     };

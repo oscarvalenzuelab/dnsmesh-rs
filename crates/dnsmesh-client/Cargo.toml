@@ -15,6 +15,7 @@ dnsmesh-net = { path = "../dnsmesh-net" }
 dnsmesh-storage = { path = "../dnsmesh-storage" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 parking_lot = "0.12"
 thiserror = "2"
 tracing = "0.1"
