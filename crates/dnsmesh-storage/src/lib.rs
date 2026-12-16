@@ -36,7 +36,7 @@ pub use connection::{default_db_path, OpenedDb};
 pub use contacts::{Contact, ContactStore, NewContact};
 pub use error::StorageError;
 pub use intro_queue::{IntroQueue, NewIntro, PendingIntro};
-pub use prekeys::{GeneratedPrekey, PrekeyStore};
+pub use prekeys::{GeneratedPrekey, PrekeyStore, PREKEY_GRACE_SECONDS};
 pub use replay_cache::{ReplayCache, DEFAULT_TTL_SECS};
 
 /// Crate version, used by health-check / `dnsmesh --version` style code.

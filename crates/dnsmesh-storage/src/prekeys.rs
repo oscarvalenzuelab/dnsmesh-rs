@@ -410,15 +410,28 @@ mod tests {
     }
 
     #[test]
-    fn expired_prekeys_are_invisible_until_cleanup() {
+    fn expired_prekeys_stay_readable_for_the_grace_period_only() {
         let s = store();
         // ttl_seconds = 0 means exp == now; the > now filter excludes it.
         let pool = s.generate_pool(2, 0).unwrap();
         assert_eq!(s.count_live().unwrap(), 0);
         assert!(s.list_live_ids().unwrap().is_empty());
-        for entry in &pool {
-            assert!(s.get_private_key(entry.prekey.prekey_id).unwrap().is_none());
-        }
+        let readable = || {
+            pool.iter()
+                .filter(|e| s.get_private_key(e.prekey.prekey_id).unwrap().is_some())
+                .count()
+        };
+        assert_eq!(readable(), 2);
+        assert_eq!(s.cleanup_expired().unwrap(), 0);
+
+        s.conn
+            .lock()
+            .execute(
+                "UPDATE prekeys SET exp = exp - ?1",
+                params![i64_secs(PREKEY_GRACE_SECONDS)],
+            )
+            .unwrap();
+        assert_eq!(readable(), 0);
         assert_eq!(s.cleanup_expired().unwrap(), 2);
         assert_eq!(s.cleanup_expired().unwrap(), 0);
     }

@@ -34,7 +34,7 @@ use dnsmesh_core::crypto::derive_user_id;
 use dnsmesh_core::manifest::SlotManifest;
 use dnsmesh_storage::NewIntro;
 
-use crate::addressing::{slot_domain, slot_for_msg_id, DEFAULT_TTL_SECONDS};
+use crate::addressing::{slot_domain, slot_for_msg_id, DEFAULT_TTL_SECONDS, MAX_MESSAGE_TTL_SECONDS, MIN_MESSAGE_TTL_SECONDS};
 use crate::client::DmpClient;
 use crate::error::ClientError;
 use crate::receive::{query_slots, InboxMessage};
@@ -66,6 +66,25 @@ pub struct ClaimFailure {
 pub struct ClaimSend {
     pub msg_id: [u8; 16],
     pub claim_failures: Vec<ClaimFailure>,
+}
+
+/// How to send one message. See [`DmpClient::send`].
+#[derive(Debug, Clone)]
+pub struct SendOptions<'a> {
+    /// How long the message waits for the recipient, in seconds, from
+    /// [`MIN_MESSAGE_TTL_SECONDS`] to [`MAX_MESSAGE_TTL_SECONDS`].
+    pub ttl_seconds: u64,
+    /// Provider zones that should also carry a claim for it.
+    pub claim_via: &'a [&'a str],
+}
+
+impl Default for SendOptions<'_> {
+    fn default() -> Self {
+        Self {
+            ttl_seconds: DEFAULT_TTL_SECONDS,
+            claim_via: &[],
+        }
+    }
 }
 
 impl ClaimSend {
@@ -128,9 +147,24 @@ impl DmpClient {
         Ok(ok)
     }
 
-    /// Wrap [`Self::send_message`] with claim routing: send the message
-    /// as usual, then publish a claim record for it at every zone in
+    /// [`Self::send`] with the default lifetime and a claim at every zone in
     /// `provider_zones`.
+    pub async fn send_message_with_claim(
+        &self,
+        recipient: &str,
+        plaintext: &[u8],
+        provider_zones: &[&str],
+    ) -> Result<ClaimSend, ClientError> {
+        let options = SendOptions {
+            claim_via: provider_zones,
+            ..SendOptions::default()
+        };
+        self.send(recipient, plaintext, &options).await
+    }
+
+    /// Send a message to a pinned contact, then publish a claim record for
+    /// it at every zone in `options.claim_via`. `recipient` is given as for
+    /// [`Self::send_message`].
     ///
     /// Manifest-publish failures bubble up. Claim-publish failures are
     /// best-effort and logged via `tracing::warn!` — a recipient that
@@ -146,16 +180,26 @@ impl DmpClient {
     /// it. Failures are returned rather than logged and dropped, because
     /// the caller asked for those providers explicitly and a silent no-op
     /// looks identical to success.
-    pub async fn send_message_with_claim(
+    pub async fn send(
         &self,
         recipient: &str,
         plaintext: &[u8],
-        provider_zones: &[&str],
+        options: &SendOptions<'_>,
     ) -> Result<ClaimSend, ClientError> {
+        let ttl = options.ttl_seconds;
+        if !(MIN_MESSAGE_TTL_SECONDS..=MAX_MESSAGE_TTL_SECONDS).contains(&ttl) {
+            return Err(ClientError::InvalidConfig(format!(
+                "message lifetime must be {MIN_MESSAGE_TTL_SECONDS} to                  {MAX_MESSAGE_TTL_SECONDS} seconds, got {ttl}",
+            )));
+        }
+        // The message and its claims share one expiry, so a claim never points
+        // at a message that is already gone.
+        let now = unix_now();
+        let exp = now.saturating_add(ttl);
         // Resolved once, so the message and its claims cannot end up
         // addressed to different people.
         let contact = self.resolve_contact(recipient)?;
-        let msg_id = self.send_to_contact(&contact, plaintext).await?;
+        let msg_id = self.publish_message(&contact, plaintext, now, exp).await?;
         let recipient_id = derive_user_id(&contact.x25519_pk);
         // `slot_for_msg_id` returns a u32 because the manifest helpers
         // build DNS labels from it; ClaimRecord.slot is u8 because
@@ -165,12 +209,11 @@ impl DmpClient {
         let slot_u32 = slot_for_msg_id(&msg_id);
         let slot = u8::try_from(slot_u32).map_err(|_| {
             ClientError::InvalidConfig(format!(
-                "send_message_with_claim: slot {slot_u32} from slot_for_msg_id does not fit in u8",
+                "send: slot {slot_u32} from slot_for_msg_id does not fit in u8",
             ))
         })?;
-        let exp = unix_now().saturating_add(DEFAULT_TTL_SECONDS);
         let mut claim_failures = Vec::new();
-        for zone in provider_zones {
+        for zone in options.claim_via {
             match self
                 .publish_claim(&recipient_id, slot, &msg_id, exp, zone)
                 .await

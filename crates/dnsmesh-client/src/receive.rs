@@ -394,6 +394,14 @@ impl DmpClient {
             &manifest.recipient_id,
             &manifest.sender_spk,
         );
+        // Looked up before any chunk. A message whose prekey is gone can never
+        // be opened, and it stays listed until it expires, so every poll would
+        // otherwise download it again.
+        let prekey_sk = if manifest.prekey_id == NO_PREKEY {
+            None
+        } else {
+            Some(self.prekeys.get_private_key(manifest.prekey_id).ok()??)
+        };
         let chunker = MessageChunker::new(true);
 
         // Walk every chunk position up to total_chunks, collecting
@@ -462,12 +470,9 @@ impl DmpClient {
 
         // Prekey-based ECDH path for forward secrecy. When prekey_id
         // is NO_PREKEY (0) we fall back to the long-term identity
-        // secret; otherwise we look up the matching one-time X25519
-        // private key and decrypt with it.
-        let raw_plaintext = if manifest.prekey_id == NO_PREKEY {
-            self.crypto.decrypt_message(&encrypted, Some(&aad)).ok()?
-        } else {
-            let prekey_sk = self.prekeys.get_private_key(manifest.prekey_id).ok()??;
+        // secret; otherwise we decrypt with the matching one-time X25519
+        // private key.
+        let raw_plaintext = if let Some(prekey_sk) = prekey_sk {
             // We don't depend on x25519_dalek directly (no new top-
             // level dep), so we can't build a `StaticSecret` from the
             // prekey bytes here. Instead we rebuild a transient
@@ -478,6 +483,8 @@ impl DmpClient {
             // private seed zeroizes through `Zeroize`.
             let prekey_crypto = DmpCrypto::from_private_bytes(&prekey_sk[..]).ok()?;
             prekey_crypto.decrypt_message(&encrypted, Some(&aad)).ok()?
+        } else {
+            self.crypto.decrypt_message(&encrypted, Some(&aad)).ok()?
         };
 
         // Peel any DMPv2 envelope. A v1 plaintext (no prefix) is

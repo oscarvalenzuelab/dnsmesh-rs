@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 
+use dnsmesh_client::addressing::DEFAULT_TTL_SECONDS;
 use clap::{Args as ClapArgs, Parser, Subcommand};
 
 /// `dnsmesh` — DMP command-line interface.

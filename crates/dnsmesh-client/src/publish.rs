@@ -50,13 +50,15 @@ impl DmpClient {
     ///
     /// `ttl_seconds` is applied to BOTH the published TXT record and the
     /// stored exp field, matching Python `refresh_prekeys`.  Returns the
-    /// number of records the writer actually accepted.
+    /// number of records the writer actually accepted. Also deletes private
+    /// halves too old for any message to still need them.
     pub async fn refresh_prekeys(&self, count: u32, ttl_seconds: u64) -> Result<u32, ClientError> {
         let ttl = if ttl_seconds == 0 {
             DEFAULT_PREKEY_TTL_SECONDS
         } else {
             ttl_seconds
         };
+        self.prekeys.cleanup_expired()?;
         // u32 wide enough for u32::MAX prekeys on the wire; cap at usize for the
         // local pool generator.
         let pool = self.prekeys.generate_pool(count as usize, ttl)?;

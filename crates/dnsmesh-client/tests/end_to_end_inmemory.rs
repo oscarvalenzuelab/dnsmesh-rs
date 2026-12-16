@@ -1629,3 +1629,105 @@ async fn legacy_contact_without_a_zone_is_tied_to_the_zone_it_meant() {
     assert!(sam.remove_contact("bob@home.zone").await.unwrap());
     assert_eq!(sam.list_contacts().await.unwrap().len(), 2);
 }
+
+/// The lifetime the sender picks is what both the message and its claim carry.
+#[tokio::test]
+async fn message_lifetime_reaches_the_manifest_and_the_claim() {
+    use dnsmesh_client::addressing::{
+        DEFAULT_TTL_SECONDS, MAX_MESSAGE_TTL_SECONDS, MIN_MESSAGE_TTL_SECONDS,
+    };
+    use dnsmesh_client::{ClientError, SendOptions};
+    use dnsmesh_core::claim::{claim_rrset_name, ClaimRecord};
+
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-life", store.clone()).await;
+    let bob = make_client("bob-life", store.clone()).await;
+    bob.publish_identity(false).await.unwrap();
+    let contact = alice.fetch_identity("bob-life@mesh.local").await.unwrap();
+    let bob_id = derive_user_id(&contact.x25519_pk);
+    alice.add_contact(contact).await.unwrap();
+
+    // Find the signed manifest for one message and how long it lives.
+    let manifest_for = |msg_id: [u8; 16]| {
+        let store = store.clone();
+        async move {
+            let name = slot_domain(&bob_id, slot_for_msg_id(&msg_id), "mesh.local");
+            let records = store.query_txt_record(&name).await.unwrap().unwrap();
+            records
+                .iter()
+                .filter_map(|r| SlotManifest::parse_and_verify(r))
+                .map(|(m, _)| m)
+                .find(|m| m.msg_id == msg_id)
+                .unwrap()
+        }
+    };
+
+    let msg_id = alice
+        .send_message("bob-life@mesh.local", b"default")
+        .await
+        .unwrap();
+    let m = manifest_for(msg_id).await;
+    assert_eq!(m.exp - m.ts, DEFAULT_TTL_SECONDS);
+
+    let send = |ttl_seconds| {
+        let alice = &alice;
+        async move {
+            let options = SendOptions {
+                ttl_seconds,
+                claim_via: &["provider.zone"],
+            };
+            alice.send("bob-life@mesh.local", b"x", &options).await
+        }
+    };
+    for ttl in [MIN_MESSAGE_TTL_SECONDS, MAX_MESSAGE_TTL_SECONDS] {
+        let sent = send(ttl).await.unwrap();
+        assert!(sent.all_claims_published());
+        let m = manifest_for(sent.msg_id).await;
+        assert_eq!(m.exp - m.ts, ttl);
+        let slot = u8::try_from(slot_for_msg_id(&sent.msg_id)).unwrap();
+        let name = claim_rrset_name(&bob_id, slot, "provider.zone").unwrap();
+        let records = store.query_txt_record(&name).await.unwrap().unwrap();
+        let claim = records
+            .iter()
+            .filter_map(|r| ClaimRecord::parse_and_verify(r, None, 60))
+            .find(|c| c.msg_id == sent.msg_id)
+            .unwrap();
+        assert_eq!(claim.exp, m.exp);
+    }
+    for ttl in [0, MIN_MESSAGE_TTL_SECONDS - 1, MAX_MESSAGE_TTL_SECONDS + 1] {
+        assert!(
+            matches!(send(ttl).await, Err(ClientError::InvalidConfig(_))),
+            "{ttl} must be refused",
+        );
+    }
+}
+
+/// A prekey can expire while a message encrypted to it is still waiting.
+/// The recipient must be able to open it anyway.
+#[tokio::test]
+async fn message_outlives_the_prekey_it_was_sent_with() {
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-grace", store.clone()).await;
+    let bob = make_client("bob-grace", store.clone()).await;
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(1, 2).await.unwrap();
+    let contact = alice.fetch_identity("bob-grace@mesh.local").await.unwrap();
+    let bob_id = derive_user_id(&contact.x25519_pk);
+    alice.add_contact(contact).await.unwrap();
+    let msg_id = alice
+        .send_message("bob-grace@mesh.local", b"still here")
+        .await
+        .unwrap();
+
+    let name = slot_domain(&bob_id, slot_for_msg_id(&msg_id), "mesh.local");
+    let records = store.query_txt_record(&name).await.unwrap().unwrap();
+    let (manifest, _) = SlotManifest::parse_and_verify(&records[0]).unwrap();
+    assert_ne!(manifest.prekey_id, 0, "must be encrypted to the prekey");
+
+    tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
+    // Publishing a new pool must not throw the old key away either.
+    bob.refresh_prekeys(1, 3600).await.unwrap();
+    let inbox = bob.receive_messages().await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].plaintext, b"still here");
+}
