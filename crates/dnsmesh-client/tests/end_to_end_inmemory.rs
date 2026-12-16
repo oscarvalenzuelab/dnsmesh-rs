@@ -1693,9 +1693,7 @@ async fn message_lifetime_reaches_the_manifest_and_the_claim() {
         for n in 0..m.data_chunks {
             let chunk = chunk_domain(&key, n, "mesh.local");
             let records = store.query_txt_record(&chunk).await.unwrap().unwrap();
-            let wire = B64
-                .decode(records[0].rsplit_once("d=").unwrap().1)
-                .unwrap();
+            let wire = B64.decode(records[0].rsplit_once("d=").unwrap().1).unwrap();
             blocks.push(MessageChunker::new(true).unwrap_block(&wire).unwrap());
         }
         let shares: Vec<_> = blocks.iter().map(Vec::as_slice).enumerate().collect();
