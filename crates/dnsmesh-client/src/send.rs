@@ -6,7 +6,6 @@
 //! erasure-encode, RS-wrap each share, publish chunks, then publish the
 //! signed [`SlotManifest`] at the recipient's mailbox slot.
 
-
 use dnsmesh_core::chunking::MessageChunker;
 use dnsmesh_core::crypto::derive_user_id;
 use dnsmesh_core::envelope;

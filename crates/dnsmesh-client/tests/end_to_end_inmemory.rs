@@ -1669,7 +1669,7 @@ async fn message_lifetime_reaches_the_manifest_and_the_claim() {
     let m = manifest_for(msg_id).await;
     assert_eq!(m.exp - m.ts, DEFAULT_TTL_SECONDS);
 
-    let send = |ttl_seconds| {
+    let send_for = |ttl_seconds| {
         let alice = &alice;
         async move {
             let options = SendOptions {
@@ -1680,7 +1680,7 @@ async fn message_lifetime_reaches_the_manifest_and_the_claim() {
         }
     };
     for ttl in [MIN_MESSAGE_TTL_SECONDS, MAX_MESSAGE_TTL_SECONDS] {
-        let sent = send(ttl).await.unwrap();
+        let sent = send_for(ttl).await.unwrap();
         assert!(sent.all_claims_published());
         let m = manifest_for(sent.msg_id).await;
         assert_eq!(m.exp - m.ts, ttl);
@@ -1696,7 +1696,7 @@ async fn message_lifetime_reaches_the_manifest_and_the_claim() {
     }
     for ttl in [0, MIN_MESSAGE_TTL_SECONDS - 1, MAX_MESSAGE_TTL_SECONDS + 1] {
         assert!(
-            matches!(send(ttl).await, Err(ClientError::InvalidConfig(_))),
+            matches!(send_for(ttl).await, Err(ClientError::InvalidConfig(_))),
             "{ttl} must be refused",
         );
     }
