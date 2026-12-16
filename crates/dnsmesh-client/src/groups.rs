@@ -43,8 +43,9 @@ const REMIND_SECONDS: u64 = 60 * 60;
 /// before that end is still on a server after a day.
 const REMEMBER_END_SECONDS: u64 = 2 * DAY;
 
-/// Most open invites from people we do not know. More are dropped, and come
-/// again because the sender gets no answer.
+/// Most open invites from people we do not know, with the ended groups we
+/// remember. More are dropped. The sender gets no answer and repeats the
+/// invite for a week, so it can still arrive when there is room.
 const MAX_OPEN_INVITES: usize = 50;
 
 /// How many people to send to at once.
@@ -72,7 +73,8 @@ pub struct GroupMember {
     pub ed25519_spk: [u8; 32],
     pub is_owner: bool,
     pub is_me: bool,
-    /// Whether they answered the invite. Only the owner knows.
+    /// Whether they answered the invite. Only the owner knows, and only
+    /// while the group is open.
     pub joined: Option<bool>,
     /// When we first saw them in the group, Unix seconds.
     pub added_at: u64,
@@ -239,6 +241,7 @@ impl DmpClient {
     fn view(&self, group: StoredGroup) -> Result<Group, ClientError> {
         let me = self.my_spk();
         let owned = group.owner_spk == me;
+        let open = group.state != GroupState::Closed;
         let run_by = find(&group, &group.owner_spk).map_or_else(String::new, |m| m.address.clone());
         let mut members = Vec::with_capacity(group.members.len());
         for m in group.members {
@@ -249,7 +252,7 @@ impl DmpClient {
             members.push(GroupMember {
                 is_owner: m.ed25519_spk == group.owner_spk,
                 is_me,
-                joined: (owned && !is_me).then_some(m.acked_version >= m.since),
+                joined: (owned && open && !is_me).then_some(m.acked_version >= m.since),
                 added_at: m.added_at,
                 has_left: m.has_left,
                 key_conflict: !is_me && self.has_other_keys(&m)?,
@@ -528,8 +531,8 @@ impl DmpClient {
             .flat_map(|g| {
                 g.members.iter().filter(move |m| match g.state {
                     GroupState::Joined => !m.has_left,
-                    // Only what the sender of the invite can see anyway. Mail
-                    // from the others is still there once we join.
+                    // Only what the sender of the invite can see anyway. Once
+                    // we join, mail of the last day from the others is read.
                     GroupState::Invited => m.ed25519_spk == g.owner_spk,
                     // Answers to "this group is closed".
                     GroupState::Closed => g.owner_spk == me && m.acked_version < m.since,
@@ -553,7 +556,7 @@ impl DmpClient {
     }
 
     /// Act on a group message. Local only, so it can safely run before the
-    /// message is marked as seen. Opening one twice does no harm.
+    /// message is marked as seen. Opening one twice costs an answer at most.
     pub(crate) fn open_group_message(&self, mail: &Arrived<'_>) -> Result<Outcome, ClientError> {
         if mail.sender_spk == self.my_spk() {
             return Ok(Outcome::Done);
@@ -675,15 +678,23 @@ impl DmpClient {
         ended: Option<StoredGroup>,
     ) -> Result<Outcome, ClientError> {
         let me = self.my_spk();
-        if ended.is_some_and(|g| mail.tag.version <= g.version) {
+        if ended
+            .as_ref()
+            .is_some_and(|g| mail.tag.version <= g.version)
+        {
             return Ok(Outcome::Done);
         }
         let now = unix_now();
         if list.members.is_empty() {
             // Mail can arrive in any order. Remember the end, so that the
             // invite it belongs to does not count when it turns up.
-            if !mail.blocked && self.has_room_for_invites()? {
-                self.store_first(&StoredGroup {
+            // A contact's invite is taken without asking, so always for them.
+            let remember = !mail.blocked
+                && (ended.is_some()
+                    || self.has_contact_key(&mail.sender_spk)?
+                    || self.has_room_for_invites()?);
+            if remember {
+                let end = StoredGroup {
                     group_id: mail.tag.group_id,
                     nonce: list.nonce,
                     name: String::new(),
@@ -695,7 +706,10 @@ impl DmpClient {
                     ask_due: false,
                     last_ask_at: 0,
                     members: Vec::new(),
-                })?;
+                };
+                if !self.store_first(&end)? {
+                    return self.open_list(mail);
+                }
             }
             return Ok(Outcome::Done);
         }
@@ -741,21 +755,35 @@ impl DmpClient {
             last_ask_at: 0,
             members: rows_from(list, &[], now),
         };
-        self.store_first(&group)?;
+        if !self.store_first(&group)? {
+            return self.open_list(mail);
+        }
         Ok(Outcome::Done)
     }
 
     /// Store a group, or replace what we have if that is older and only
-    /// says the group is over.
-    fn store_first(&self, group: &StoredGroup) -> Result<(), ClientError> {
-        if !self.group_store.insert(group)? {
-            self.group_store.update(&group.group_id, |known| {
-                if known.members.is_empty() && known.version < group.version {
-                    known.clone_from(group);
-                }
-            })?;
+    /// says the group is over. `false` if another check for mail stored more
+    /// than that in the meantime: then the list has to be looked at again.
+    fn store_first(&self, group: &StoredGroup) -> Result<bool, ClientError> {
+        if self.group_store.insert(group)? {
+            return Ok(true);
         }
-        Ok(())
+        let replaced = self.group_store.update(&group.group_id, |known| {
+            let older = known.members.is_empty() && known.version < group.version;
+            if older {
+                known.clone_from(group);
+            }
+            older
+        })?;
+        Ok(replaced == Some(true))
+    }
+
+    fn has_contact_key(&self, spk: &[u8; 32]) -> Result<bool, ClientError> {
+        let stored = self.contacts.list_contacts()?;
+        Ok(stored
+            .into_iter()
+            .map(Contact::from_stored)
+            .any(|c| c.ed25519_spk == *spk))
     }
 
     /// Strangers can send any number of invites.
@@ -813,7 +841,8 @@ impl DmpClient {
         for mut group in self.group_store.list()? {
             if group.members.is_empty() {
                 if now.abs_diff(group.changed_at) >= REMEMBER_END_SECONDS {
-                    self.group_store.delete(&group.group_id)?;
+                    self.group_store
+                        .delete_ended(&group.group_id, group.version)?;
                 }
                 continue;
             }
@@ -1087,7 +1116,14 @@ fn open_as_member(group: &mut StoredGroup, mail: &Arrived<'_>, now: u64) {
 fn open_last_list(group: &mut StoredGroup, version: u64, now: u64) {
     let newer = version > group.version;
     match group.state {
-        GroupState::Invited if newer => group.state = GroupState::Ignored,
+        // Never joined, so there is nothing to keep but the version. Strangers
+        // could fill the database otherwise.
+        GroupState::Invited | GroupState::Ignored if newer => {
+            group.state = GroupState::Closed;
+            group.changed_at = now;
+            group.name.clear();
+            group.members.clear();
+        }
         GroupState::Joined if newer => {
             group.state = GroupState::Closed;
             group.changed_at = now;

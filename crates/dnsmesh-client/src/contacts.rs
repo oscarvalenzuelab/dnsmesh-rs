@@ -41,7 +41,7 @@ impl Contact {
     }
 
     /// Promote a stored contact into the public type.
-    fn from_stored(stored: StoredContact) -> Self {
+    pub(crate) fn from_stored(stored: StoredContact) -> Self {
         Self {
             username: stored.username,
             x25519_pk: stored.x25519_pk,

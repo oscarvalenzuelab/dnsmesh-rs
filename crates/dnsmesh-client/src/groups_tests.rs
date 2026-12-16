@@ -109,6 +109,11 @@ async fn settle(people: &[&DmpClient]) {
             check(person).await;
         }
     }
+    // Some of it may have to wait, but nothing may go around in circles.
+    let server_writes = |who: &DmpClient| who.group_errands(unix_now()).unwrap().len();
+    for person in people {
+        assert_eq!(server_writes(person), 0, "{}", person.username);
+    }
 }
 
 fn names(group: &Group) -> Vec<&str> {
@@ -536,20 +541,23 @@ async fn asking_after_a_removal_gets_the_last_list() {
     let server = Arc::new(Server::default());
     let (ana, bob, _kim, id) = friends(&server).await;
     ana.remove_group_member(&id, "bob@mesh.local").unwrap();
-    // The last list is sent, but bob cannot read it.
+    // The last list is sent, but is lost before bob looks.
     sync(&ana).await;
+    let mailbox = format!("mb-{}", hash12(&bob.user_id()));
+    for name in server.store.list_names() {
+        if name.contains(&mailbox) {
+            server.delete_txt_record(&name, None).await.unwrap();
+        }
+    }
+    check(&bob).await;
+    assert_eq!(only_group(&bob).state, GroupState::Joined);
     age(&ana, &id, RETRY_SECONDS);
     let writes = *server.writes.lock();
     sync(&ana).await;
     assert_eq!(*server.writes.lock(), writes);
     send_raw(&bob, &ana, &id, 1, GroupKind::Ask, &[]).await;
     check(&ana).await;
-    let sent = server.log.lock().len();
     sync(&ana).await;
-    assert!(
-        server.log.lock().len() > sent,
-        "asking made her say it again"
-    );
     check(&bob).await;
     assert_eq!(only_group(&bob).state, GroupState::Closed);
 }
@@ -1209,19 +1217,23 @@ async fn invites_from_strangers_are_limited_and_those_of_contacts_are_not() {
     check(&bob).await;
     assert_eq!(bob.groups().unwrap().len(), MAX_OPEN_INVITES);
     let extra = eve.create_group("More", &["bob"]).unwrap().id;
-    sync(&eve).await;
-    send_raw(
-        &eve,
-        &bob,
-        &[9; 16],
-        2,
-        GroupKind::List,
-        &last_list(&eve, &extra),
-    )
-    .await;
+    let end = last_list(&eve, &extra);
+    send_raw(&eve, &bob, &extra, 2, GroupKind::List, &end).await;
     check(&bob).await;
     assert_eq!(bob.group_store.list().unwrap().len(), MAX_OPEN_INVITES);
+    sync(&eve).await;
+    check(&bob).await;
+    assert_eq!(bob.group_store.list().unwrap().len(), MAX_OPEN_INVITES);
+
     ana.create_group("Friends", &["bob"]).unwrap();
+    sync(&ana).await;
+    check(&bob).await;
+    assert_eq!(bob.groups().unwrap().len(), MAX_OPEN_INVITES + 1);
+    // Nor is a contact's removal forgotten when it overtakes the invite.
+    let late = ana.create_group("Late", &["bob"]).unwrap().id;
+    let end = last_list(&ana, &late);
+    send_raw(&ana, &bob, &late, 2, GroupKind::List, &end).await;
+    check(&bob).await;
     sync(&ana).await;
     check(&bob).await;
     assert_eq!(bob.groups().unwrap().len(), MAX_OPEN_INVITES + 1);
@@ -1275,7 +1287,7 @@ async fn a_goodbye_from_somebody_who_is_out_changes_nothing() {
     assert_eq!((group.version, names(&group)), (3, vec!["ana", "kim"]));
 }
 
-/// Bob and kim only know each other from the group.
+/// Bob knows neither ana nor kim.
 #[tokio::test(start_paused = true)]
 async fn a_blocked_member_is_heard_when_leaving_and_not_in_private() {
     let server = Arc::new(Server::default());
@@ -1308,4 +1320,63 @@ async fn a_blocked_member_is_heard_when_leaving_and_not_in_private() {
     let seen: Vec<_> = check(&bob).await.into_iter().map(|m| m.plaintext).collect();
     assert_eq!(seen, [b"bye"]);
     assert!(bob.list_intros().await.unwrap().is_empty());
+}
+
+/// Two checks for mail can open the first two lists of a group at once.
+#[tokio::test(start_paused = true)]
+async fn the_newer_of_two_first_lists_wins() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    let open = |version, body: &[u8]| {
+        let mail = Arrived {
+            sender_spk: ana.my_spk(),
+            sender_label: None,
+            blocked: false,
+            tag: &GroupTag {
+                group_id: id,
+                version,
+                kind: GroupKind::List,
+                message_id: [0; 16],
+            },
+            body,
+        };
+        // As if bob did not have the group when this one began.
+        let list = MemberList::from_bytes(body).unwrap();
+        assert_eq!(
+            bob.open_first_list(&mail, list, None).unwrap(),
+            Outcome::Done
+        );
+    };
+    ana.rename_group(&id, "Lunch").unwrap();
+    open(2, &current_list(&ana, &id));
+    assert_eq!(only_group(&bob).name, "Lunch");
+    open(3, &last_list(&ana, &id));
+    assert_eq!(only_group(&bob).state, GroupState::Closed);
+}
+
+/// Invites that were taken back must not pile up, nor the ones bob refused.
+#[tokio::test(start_paused = true)]
+async fn an_invite_that_was_taken_back_is_forgotten() {
+    let server = Arc::new(Server::default());
+    let eve = person("eve", &server).await;
+    let bob = person("bob", &server).await;
+    pin(&eve, &bob).await;
+    for refuse in [false, true] {
+        let id = eve.create_group("Spam", &["bob"]).unwrap().id;
+        sync(&eve).await;
+        check(&bob).await;
+        if refuse {
+            bob.ignore_group(&id).unwrap();
+        }
+        eve.close_group(&id).unwrap();
+        sync(&eve).await;
+        check(&bob).await;
+        let stored = bob.group_store.get(&id).unwrap().unwrap();
+        assert_eq!((stored.version, stored.members.len()), (2, 0));
+        age(&bob, &id, REMEMBER_END_SECONDS);
+        sync(&bob).await;
+        assert_eq!(bob.group_store.list().unwrap(), []);
+    }
+    let group = eve.groups().unwrap().pop().unwrap();
+    assert_eq!(group.members[1].joined, None, "no longer of interest");
 }

@@ -77,7 +77,8 @@ pub struct StoredMember {
     pub since: u64,
     /// They told us they left, and the owner's list does not say so yet.
     pub has_left: bool,
-    /// Taken off the list. Kept until they know.
+    /// Taken off the list. Kept until they know, or for a week after they
+    /// were told.
     pub removed: bool,
     /// Highest version they told the owner they have.
     pub acked_version: u64,
@@ -141,11 +142,14 @@ impl GroupStore {
         Ok(true)
     }
 
-    /// Forget a group and its members.
-    pub fn delete(&self, group_id: &[u8; 16]) -> Result<(), StorageError> {
-        self.conn
-            .lock()
-            .execute("DELETE FROM groups WHERE group_id = ?1", params![group_id])?;
+    /// Forget a group that has no members, if it is still at `version`. It
+    /// may have come back to life since the caller looked.
+    pub fn delete_ended(&self, group_id: &[u8; 16], version: u64) -> Result<(), StorageError> {
+        self.conn.lock().execute(
+            "DELETE FROM groups WHERE group_id = ?1 AND version = ?2 AND NOT EXISTS \
+             (SELECT 1 FROM group_members WHERE group_id = ?1)",
+            params![group_id, version],
+        )?;
         Ok(())
     }
 
@@ -375,18 +379,17 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_group_takes_its_members_and_no_others() {
+    fn only_an_ended_group_at_the_same_version_is_deleted() {
         let store = store();
-        store.insert(&group(1)).unwrap();
+        let mut ended = group(1);
+        ended.members.clear();
+        store.insert(&ended).unwrap();
         store.insert(&group(2)).unwrap();
-        store.delete(&[1; 16]).unwrap();
+        store.delete_ended(&[1; 16], ended.version + 1).unwrap();
+        store.delete_ended(&[2; 16], group(2).version).unwrap();
+        assert_eq!(store.list().unwrap().len(), 2);
+        store.delete_ended(&[1; 16], ended.version).unwrap();
         assert_eq!(store.list().unwrap(), [group(2)]);
-        let rows: i64 = store
-            .conn
-            .lock()
-            .query_row("SELECT count(*) FROM group_members", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(rows, 3);
     }
 
     /// Two members with one key cannot be stored, and a write that fails
