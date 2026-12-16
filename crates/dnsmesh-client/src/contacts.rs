@@ -72,21 +72,18 @@ impl DmpClient {
         }
     }
 
-    /// The stored row for `username` in `zone` (already canonical), if any.
-    /// A row spelled canonically wins over a legacy spelling of the same zone.
-    fn stored_contact(
+    /// Every stored row for `username` in `zone` (already canonical). The
+    /// canonically spelled row comes first; rows holding an older spelling of
+    /// the same zone follow it.
+    fn stored_contacts(
         &self,
         username: &str,
         zone: &str,
-    ) -> Result<Option<StoredContact>, ClientError> {
-        if let Some(exact) = self.contacts.get_contact(username, zone)? {
-            return Ok(Some(exact));
-        }
-        Ok(self
-            .contacts
-            .find_contacts(username)?
-            .into_iter()
-            .find(|c| self.contact_zone(&c.domain) == zone))
+    ) -> Result<Vec<StoredContact>, ClientError> {
+        let mut rows = self.contacts.find_contacts(username)?;
+        rows.retain(|c| self.contact_zone(&c.domain) == zone);
+        rows.sort_by_key(|c| c.domain != zone);
+        Ok(rows)
     }
 
     /// Find the pinned contact a caller means by `recipient`.
@@ -118,7 +115,9 @@ impl DmpClient {
             (recipient.to_string(), zones.pop().ok_or_else(not_found)?)
         };
         let stored = self
-            .stored_contact(&username, &zone)?
+            .stored_contacts(&username, &zone)?
+            .into_iter()
+            .next()
             .ok_or_else(not_found)?;
         Ok(Contact {
             domain: zone,
@@ -245,15 +244,19 @@ impl DmpClient {
     #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn add_contact(&self, mut contact: Contact) -> Result<bool, ClientError> {
         contact.domain = self.contact_zone(&contact.domain);
-        let existing = self.stored_contact(&contact.username, &contact.domain)?;
-        if let Some(old) = &existing {
-            if old.domain != contact.domain {
+        let existing = self.stored_contacts(&contact.username, &contact.domain)?;
+        if let Some((first, others)) = existing.split_first() {
+            if first.domain != contact.domain {
                 self.contacts
-                    .set_contact_domain(&old.username, &old.domain, &contact.domain)?;
+                    .set_contact_domain(&first.username, &first.domain, &contact.domain)?;
+            }
+            // Left behind, these would keep the old keys trusted.
+            for old in others {
+                self.contacts.remove_contact(&old.username, &old.domain)?;
             }
         }
         self.contacts.add_contact(contact.to_new_contact())?;
-        Ok(existing.is_none())
+        Ok(existing.is_empty())
     }
 
     /// Remove a pinned contact, given as for [`Self::send_message`].
@@ -269,11 +272,12 @@ impl DmpClient {
             Err(ClientError::ContactNotFound { .. }) => return Ok(false),
             Err(e) => return Err(e),
         };
-        // The row may still hold a legacy spelling of the zone.
-        match self.stored_contact(&contact.username, &contact.domain)? {
-            Some(row) => Ok(self.contacts.remove_contact(&row.username, &row.domain)?),
-            None => Ok(false),
+        // Every spelling goes, or the contact's keys would stay trusted.
+        let mut removed = false;
+        for row in self.stored_contacts(&contact.username, &contact.domain)? {
+            removed |= self.contacts.remove_contact(&row.username, &row.domain)?;
         }
+        Ok(removed)
     }
 
     /// List every pinned contact, sorted alphabetically.

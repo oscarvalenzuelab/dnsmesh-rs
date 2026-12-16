@@ -1576,21 +1576,37 @@ async fn legacy_contact_without_a_zone_is_the_own_zone_contact() {
     let bob = make_client_in_zone("bob", "home.zone", store.clone()).await;
     bob.publish_identity(false).await.unwrap();
     let pinned = sam.fetch_identity("bob@home.zone").await.unwrap();
-    ContactStore::new(OpenedDb::open(&path, sam.storage_key().as_ref()).unwrap())
-        .add_contact(NewContact {
+    let raw = ContactStore::new(OpenedDb::open(&path, sam.storage_key().as_ref()).unwrap());
+    let store_row = |domain: &str| {
+        raw.add_contact(NewContact {
             username: "bob",
             x25519_pk: &pinned.x25519_pk,
             ed25519_spk: &pinned.ed25519_spk,
             require_signing_key: false,
-            domain: "",
+            domain,
         })
         .unwrap();
+    };
+    store_row("");
 
     sam.send_message("bob@home.zone", b"hi").await.unwrap();
     assert_eq!(bob.receive_messages().await.unwrap().len(), 1);
 
-    assert!(!sam.add_contact(pinned).await.unwrap(), "already pinned");
+    assert!(
+        !sam.add_contact(pinned.clone()).await.unwrap(),
+        "already pinned"
+    );
     let listed = sam.list_contacts().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].domain, "home.zone");
+
+    // Two spellings side by side: re-adding leaves one, removing leaves none.
+    store_row("Home.Zone.");
+    assert_eq!(sam.list_contacts().await.unwrap().len(), 2);
+    sam.add_contact(pinned.clone()).await.unwrap();
+    assert_eq!(sam.list_contacts().await.unwrap().len(), 1);
+    store_row("");
+    assert_eq!(sam.list_contacts().await.unwrap().len(), 2);
+    assert!(sam.remove_contact("bob@home.zone").await.unwrap());
+    assert!(sam.list_contacts().await.unwrap().is_empty());
 }
