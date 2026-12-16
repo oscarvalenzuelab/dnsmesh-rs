@@ -143,9 +143,7 @@ impl DmpClient {
 
         // Build the zone walk: own zone first (preserves the legacy
         // behavior for same-mesh deployments) then each pinned
-        // contact's zone, deduped. Empty contact.domain (V1/V2 legacy
-        // rows) collapses to own zone; same-domain pins also collapse,
-        // so the common case stays a single walk.
+        // contact's zone, deduped, so the common case stays a single walk.
         //
         // Mirrors Python `_zones_to_poll`. The SENDER publishes
         // manifests under the SENDER's zone (Python `_slot_domain`
@@ -287,8 +285,9 @@ impl DmpClient {
                         results.push(decoded);
                     }
                     // Last, because it waits on the network. The message is
-                    // already marked as seen, so it must be stored before
-                    // anything can interrupt us.
+                    // already marked as seen, so an introduction must be in
+                    // the queue before anything can interrupt us. `results`
+                    // is still lost if the caller drops this future.
                     if unpublished.insert(manifest.prekey_id) {
                         self.unpublish_prekey(manifest.prekey_id).await;
                     }
