@@ -1332,3 +1332,62 @@ async fn claim_failures_are_reported_not_swallowed() {
         "a failure needs a reason the caller can show the user",
     );
 }
+
+/// A walk must look slots up concurrently, and must stay inside its bound even
+/// when pinned contacts add zones.
+#[tokio::test]
+async fn slot_walks_query_concurrently_within_the_bound() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use dnsmesh_net::NetError;
+
+    #[derive(Default)]
+    struct CountingReader {
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+        total: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DnsRecordReader for CountingReader {
+        async fn query_txt_record(&self, _name: &str) -> Result<Option<Vec<String>>, NetError> {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            self.total.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client_in_zone("alice-cc", "alice.zone", store.clone()).await;
+    alice.publish_identity(false).await.unwrap();
+    let carol = make_client_in_zone("carol-cc", "carol.zone", store.clone()).await;
+    let contact = carol.fetch_identity("alice-cc@alice.zone").await.unwrap();
+
+    let reader = Arc::new(CountingReader::default());
+    let bob = DmpClient::new(DmpClientConfig {
+        username: "bob-cc".to_string(),
+        passphrase: "passphrase-for-bob-cc".to_string(),
+        domain: "bob.zone".to_string(),
+        kdf_salt: Some(salt("bob-cc")),
+        db_path: None,
+        writer: store,
+        reader: reader.clone(),
+        rotation_chain_enabled: false,
+    })
+    .await
+    .unwrap();
+    bob.add_contact(contact).await.unwrap();
+
+    // Own zone plus alice.zone.
+    bob.receive_messages().await.unwrap();
+    assert_eq!(reader.total.swap(0, Ordering::SeqCst), 20);
+    assert_eq!(reader.peak.swap(0, Ordering::SeqCst), 10);
+
+    bob.receive_via_claim("provider.zone").await.unwrap();
+    assert_eq!(reader.total.load(Ordering::SeqCst), 10);
+    assert_eq!(reader.peak.load(Ordering::SeqCst), 10);
+}

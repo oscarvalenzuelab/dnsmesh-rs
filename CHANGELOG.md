@@ -13,6 +13,17 @@ breaking wire-format changes there will be reflected here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Checking for messages no longer waits on one DNS lookup at a time.
+  `receive_messages` and `receive_via_claim` look up mailbox slots
+  concurrently, at most 10 at once, and still process them in slot order.
+- `ResolverPool` asks the remaining resolvers at the same time once the first
+  one reports no record. A record held by any healthy resolver still wins.
+- A resolver that is cooling down after a failure is now skipped when a
+  healthy one has answered. It used to be asked for every absent name, so one
+  dead resolver could stretch a single check to minutes.
+
 ## [0.4.0] - 2026-07-31 - failed publishes say why
 
 ### Breaking
