@@ -214,6 +214,10 @@ dnsmesh send -t < message.eml
 | `-t` | Read the recipient list from RFC 5322 `To:` / `Cc:` / `Bcc:` headers in stdin. This is the sendmail-compatible mode used by `mutt` / `neomutt`. Positional addresses are accepted-and-ignored as a sendmail suppression list. |
 | `--subject <s>` | RFC 5322 subject line passthrough (no-op for plain bodies). |
 | `--from <addr>` | Override the From: header. Default: this identity's pinned address. |
+| `--ttl <seconds>` | How long the message waits for the recipient, 60 to 85800. After that it can no longer be read. Default: 3600 (one hour). |
+
+Write the recipient as `user@host`. A plain username works only while a
+single contact has it.
 
 See the [mutt integration guide]({{ site.baseurl }}/guide/mua-mutt)
 for the full MUA wiring.

@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
-use dnsmesh_client::{ClaimSend, ClientError};
+use dnsmesh_client::{ClientError, SendOptions};
 use dnsmesh_core::identity::parse_address;
 
 use crate::cli::SendArgs;
@@ -61,24 +61,12 @@ pub async fn run(
         warn_cross_zone_first_contact(&recipient_addr, client.domain());
     }
 
-    // Two shapes of result, unified below: a plain send yields just a
-    // msg_id, a claim send also reports which provider zones refused.
-    let send_result = if args.claim_via.is_empty() {
-        client
-            .send_message(&recipient_addr, &body)
-            .await
-            .map(|msg_id| ClaimSend {
-                msg_id,
-                claim_failures: Vec::new(),
-            })
-    } else {
-        // The client API takes &[&str]; flatten the owned Vec<String>
-        // into refs without an extra allocation per element.
-        let provider_refs: Vec<&str> = args.claim_via.iter().map(String::as_str).collect();
-        client
-            .send_message_with_claim(&recipient_addr, &body, &provider_refs)
-            .await
+    let claim_via: Vec<&str> = args.claim_via.iter().map(String::as_str).collect();
+    let options = SendOptions {
+        ttl_seconds: args.ttl,
+        claim_via: &claim_via,
     };
+    let send_result = client.send(&recipient_addr, &body, &options).await;
     // Replying to a sender you accepted (but didn't trust) lands here.
     // The actionable fix is one command — surface it on stderr so the
     // operator doesn't have to dig through `identity fetch` + `contacts

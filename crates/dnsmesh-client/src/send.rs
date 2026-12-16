@@ -6,7 +6,6 @@
 //! erasure-encode, RS-wrap each share, publish chunks, then publish the
 //! signed [`SlotManifest`] at the recipient's mailbox slot.
 
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use dnsmesh_core::chunking::MessageChunker;
 use dnsmesh_core::crypto::derive_user_id;
@@ -68,12 +67,6 @@ fn build_aad(
     let mut out = header.to_bytes();
     out.extend_from_slice(&prekey_id.to_be_bytes());
     out
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 impl DmpClient {

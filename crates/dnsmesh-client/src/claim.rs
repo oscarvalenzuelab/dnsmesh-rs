@@ -34,7 +34,10 @@ use dnsmesh_core::crypto::derive_user_id;
 use dnsmesh_core::manifest::SlotManifest;
 use dnsmesh_storage::NewIntro;
 
-use crate::addressing::{slot_domain, slot_for_msg_id, DEFAULT_TTL_SECONDS, MAX_MESSAGE_TTL_SECONDS, MIN_MESSAGE_TTL_SECONDS};
+use crate::addressing::{
+    slot_domain, slot_for_msg_id, DEFAULT_TTL_SECONDS, MAX_MESSAGE_TTL_SECONDS,
+    MIN_MESSAGE_TTL_SECONDS,
+};
 use crate::client::DmpClient;
 use crate::error::ClientError;
 use crate::receive::{query_slots, InboxMessage};

@@ -228,6 +228,9 @@ impl CloudflarePublisher {
     }
 }
 
+/// Longest time resolvers may keep one of our answers.
+const MAX_CACHE_TTL_SECONDS: u32 = 300;
+
 #[async_trait]
 impl DnsRecordWriter for CloudflarePublisher {
     async fn publish_txt_record(
@@ -236,11 +239,12 @@ impl DnsRecordWriter for CloudflarePublisher {
         value: &str,
         ttl_seconds: u32,
     ) -> Result<bool, NetError> {
-        // Cloudflare enforces a 60s minimum TTL. Anything lower is
-        // accepted-but-clamped silently on their side; clamp here so
-        // the value we report writing matches the value that actually
-        // hits the edge.
-        let ttl = ttl_seconds.max(60);
+        // Here the TTL is only how long resolvers may cache the answer:
+        // Cloudflare never removes a record on its own, and how long a message
+        // is valid is signed into the record. A long cache time on a mailbox
+        // slot would hide the next message put there, so cap it. 60 is the
+        // lowest value Cloudflare accepts.
+        let ttl = ttl_seconds.clamp(60, MAX_CACHE_TTL_SECONDS);
         let payload = WriteRecord {
             r#type: "TXT",
             name,
@@ -622,7 +626,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ttl_below_60_clamps_silently_to_60() {
+    async fn cache_ttl_is_kept_between_60_and_300() {
+        assert_eq!(published_ttl(30).await, 60);
+        assert_eq!(published_ttl(120).await, 120);
+        assert_eq!(published_ttl(85_800).await, 300);
+    }
+
+    /// The `ttl` field Cloudflare receives when asked to publish with `asked`.
+    async fn published_ttl(asked: u32) -> u64 {
         let server = MockServer::start().await;
         let zone_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
         let base = format!("/client/v4/zones/{zone_id}/dns_records");
@@ -636,13 +647,8 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        // Match a body containing `"ttl":60` — that's the clamp
-        // applied before the request leaves us. wiremock's body_string
-        // matcher is the simplest way to assert without parsing the
-        // whole JSON.
         Mock::given(method("POST"))
             .and(path(&base))
-            .and(wiremock::matchers::body_string_contains("\"ttl\":60"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "success": true,
                 "errors": [],
@@ -654,8 +660,15 @@ mod tests {
 
         let pub_ = CloudflarePublisher::new(config_for(&server, zone_id)).unwrap();
         assert!(pub_
-            .publish_txt_record("alice.example.com", "v", 30)
+            .publish_txt_record("alice.example.com", "v", asked)
             .await
             .unwrap());
+        let requests = server.received_requests().await.unwrap();
+        let post = requests
+            .iter()
+            .find(|r| r.method.as_str() == "POST")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
+        body["ttl"].as_u64().unwrap()
     }
 }
