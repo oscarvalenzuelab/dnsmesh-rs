@@ -12,6 +12,8 @@ pub mod client;
 pub mod contacts;
 pub mod error;
 pub mod intro;
+#[allow(dead_code)]
+pub(crate) mod paced;
 pub mod publish;
 pub mod receive;
 pub mod rotate;

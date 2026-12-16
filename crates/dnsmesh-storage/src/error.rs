@@ -35,6 +35,9 @@ pub enum StorageError {
         expected: usize,
         actual: usize,
     },
+    /// A group row holds a state this version does not know.
+    #[error("unknown group state {0:?}")]
+    UnknownGroupState(String),
     /// The storage key was not the expected length.
     #[error("storage key must be {expected} bytes, got {actual}")]
     InvalidStorageKeyLength { expected: usize, actual: usize },

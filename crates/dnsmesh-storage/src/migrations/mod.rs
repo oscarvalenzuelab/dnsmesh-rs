@@ -62,4 +62,28 @@ mod tests {
             .unwrap();
         assert_eq!(anas, 2);
     }
+
+    #[test]
+    fn v6_adds_empty_group_tables_to_an_existing_database() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::runner()
+            .set_target(Target::Version(5))
+            .run(&mut conn)
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO contacts (username, x25519_pk, ed25519_spk, first_seen_ts, domain) \
+             VALUES ('ana', x'01', x'02', 111, 'a.zone');",
+        )
+        .unwrap();
+        super::runner().run(&mut conn).unwrap();
+        let counts: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM contacts), (SELECT count(*) FROM groups), \
+                 (SELECT count(*) FROM group_members)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 0, 0));
+    }
 }

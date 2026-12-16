@@ -1,0 +1,382 @@
+//! Groups, their members, and who still has to hear about a change.
+//!
+//! The rules of group chats live in the client crate. This store only keeps
+//! the rows, and lets one change read and write a whole group in a single
+//! transaction, so a command and a check for mail cannot undo each other.
+
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+use crate::connection::OpenedDb;
+use crate::error::StorageError;
+
+/// Where this identity stands in a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupState {
+    /// Invited by someone we do not know, waiting for a decision.
+    Invited,
+    /// In the group.
+    Joined,
+    /// We left.
+    Left,
+    /// We turned the invite down, or it was taken back.
+    Ignored,
+    /// We were removed, or the group was closed.
+    Closed,
+}
+
+impl GroupState {
+    const ALL: [Self; 5] = [
+        Self::Invited,
+        Self::Joined,
+        Self::Left,
+        Self::Ignored,
+        Self::Closed,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Invited => "invited",
+            Self::Joined => "joined",
+            Self::Left => "left",
+            Self::Ignored => "ignored",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// One group with all its members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredGroup {
+    pub group_id: [u8; 16],
+    pub nonce: [u8; 16],
+    pub name: String,
+    pub owner_spk: [u8; 32],
+    /// Version of the member list.
+    pub version: u64,
+    pub state: GroupState,
+    /// When the member list last changed here, Unix seconds.
+    pub changed_at: u64,
+    /// The owner has to be told which version we have.
+    pub ack_due: bool,
+    /// The owner has to be asked for a newer list.
+    pub ask_due: bool,
+    pub last_ask_at: u64,
+    /// In list order.
+    pub members: Vec<StoredMember>,
+}
+
+/// One person in a [`StoredGroup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMember {
+    pub address: String,
+    pub x25519_pk: [u8; 32],
+    pub ed25519_spk: [u8; 32],
+    /// List version this person was added in. For a removed person, the
+    /// version that removed them.
+    pub since: u64,
+    /// They told us they left, and the owner's list does not say so yet.
+    pub has_left: bool,
+    /// Taken off the list. Kept until they know.
+    pub removed: bool,
+    /// Highest version they told the owner they have.
+    pub acked_version: u64,
+    pub added_at: u64,
+    /// This person has to be told something.
+    pub notice_due: bool,
+    /// Last attempt to tell them. 0 means right away.
+    pub last_try_at: u64,
+}
+
+/// Sqlite-backed group store.
+pub struct GroupStore {
+    conn: Mutex<Connection>,
+}
+
+impl std::fmt::Debug for GroupStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupStore").finish_non_exhaustive()
+    }
+}
+
+impl GroupStore {
+    #[must_use]
+    pub fn new(db: OpenedDb) -> Self {
+        Self {
+            conn: Mutex::new(db.into_connection()),
+        }
+    }
+
+    /// Every group, oldest first.
+    pub fn list(&self) -> Result<Vec<StoredGroup>, StorageError> {
+        let mut conn = self.conn.lock();
+        // One transaction, so a group and its members belong together.
+        let tx = conn.transaction()?;
+        let ids = tx
+            .prepare("SELECT group_id FROM groups ORDER BY rowid")?
+            .query_map([], |row| row.get::<_, [u8; 16]>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut groups = Vec::with_capacity(ids.len());
+        for id in ids {
+            groups.extend(read(&tx, &id)?);
+        }
+        Ok(groups)
+    }
+
+    pub fn get(&self, group_id: &[u8; 16]) -> Result<Option<StoredGroup>, StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        read(&tx, group_id)
+    }
+
+    /// Store a new group. `false`, changing nothing, if the id is taken.
+    pub fn insert(&self, group: &StoredGroup) -> Result<bool, StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if read(&tx, &group.group_id)?.is_some() {
+            return Ok(false);
+        }
+        write(&tx, group)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Change a group in one transaction. `None` if there is no such group.
+    ///
+    /// Nothing is written when `change` leaves the group as it was. `change`
+    /// must not call this store again.
+    pub fn update<T>(
+        &self,
+        group_id: &[u8; 16],
+        change: impl FnOnce(&mut StoredGroup) -> T,
+    ) -> Result<Option<T>, StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(before) = read(&tx, group_id)? else {
+            return Ok(None);
+        };
+        let mut after = before.clone();
+        let answer = change(&mut after);
+        if after != before {
+            write(&tx, &after)?;
+            tx.commit()?;
+        }
+        Ok(Some(answer))
+    }
+}
+
+fn read(conn: &Connection, group_id: &[u8; 16]) -> Result<Option<StoredGroup>, StorageError> {
+    let found = conn
+        .query_row(
+            "SELECT nonce, name, owner_spk, version, state, changed_at, ack_due, ask_due, \
+             last_ask_at FROM groups WHERE group_id = ?1",
+            params![group_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(4)?,
+                    StoredGroup {
+                        group_id: *group_id,
+                        nonce: row.get(0)?,
+                        name: row.get(1)?,
+                        owner_spk: row.get(2)?,
+                        version: row.get(3)?,
+                        state: GroupState::Ignored,
+                        changed_at: row.get(5)?,
+                        ack_due: row.get(6)?,
+                        ask_due: row.get(7)?,
+                        last_ask_at: row.get(8)?,
+                        members: Vec::new(),
+                    },
+                ))
+            },
+        )
+        .optional()?;
+    let Some((state, mut group)) = found else {
+        return Ok(None);
+    };
+    group.state = GroupState::ALL
+        .into_iter()
+        .find(|s| s.as_str() == state)
+        .ok_or(StorageError::UnknownGroupState(state))?;
+    group.members = conn
+        .prepare(
+            "SELECT address, x25519_pk, ed25519_spk, since, has_left, removed, acked_version, \
+             added_at, notice_due, last_try_at FROM group_members \
+             WHERE group_id = ?1 ORDER BY position",
+        )?
+        .query_map(params![group_id], |row| {
+            Ok(StoredMember {
+                address: row.get(0)?,
+                x25519_pk: row.get(1)?,
+                ed25519_spk: row.get(2)?,
+                since: row.get(3)?,
+                has_left: row.get(4)?,
+                removed: row.get(5)?,
+                acked_version: row.get(6)?,
+                added_at: row.get(7)?,
+                notice_due: row.get(8)?,
+                last_try_at: row.get(9)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(Some(group))
+}
+
+fn write(conn: &Connection, group: &StoredGroup) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO groups (group_id, nonce, name, owner_spk, version, state, changed_at, \
+         ack_due, ask_due, last_ask_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+         ON CONFLICT (group_id) DO UPDATE SET name = ?3, version = ?5, state = ?6, \
+         changed_at = ?7, ack_due = ?8, ask_due = ?9, last_ask_at = ?10",
+        params![
+            group.group_id,
+            group.nonce,
+            group.name,
+            group.owner_spk,
+            group.version,
+            group.state.as_str(),
+            group.changed_at,
+            group.ack_due,
+            group.ask_due,
+            group.last_ask_at,
+        ],
+    )?;
+    conn.execute(
+        "DELETE FROM group_members WHERE group_id = ?1",
+        params![group.group_id],
+    )?;
+    let mut insert = conn.prepare(
+        "INSERT INTO group_members (group_id, position, address, x25519_pk, ed25519_spk, since, \
+         has_left, removed, acked_version, added_at, notice_due, last_try_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
+    for (position, member) in group.members.iter().enumerate() {
+        insert.execute(params![
+            group.group_id,
+            position,
+            member.address,
+            member.x25519_pk,
+            member.ed25519_spk,
+            member.since,
+            member.has_left,
+            member.removed,
+            member.acked_version,
+            member.added_at,
+            member.notice_due,
+            member.last_try_at,
+        ])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::TEST_STORAGE_KEY;
+
+    fn store() -> GroupStore {
+        GroupStore::new(OpenedDb::open_in_memory(&TEST_STORAGE_KEY).unwrap())
+    }
+
+    /// Every field has its own value, so a swapped column shows.
+    fn group(id: u8) -> StoredGroup {
+        StoredGroup {
+            group_id: [id; 16],
+            nonce: [2; 16],
+            name: "Dinner 🎉".to_string(),
+            owner_spk: [3; 32],
+            version: 4,
+            state: GroupState::Joined,
+            changed_at: 5,
+            ack_due: true,
+            ask_due: false,
+            last_ask_at: 6,
+            members: vec![member(30, true), member(20, false)],
+        }
+    }
+
+    fn member(n: u8, on: bool) -> StoredMember {
+        StoredMember {
+            address: format!("user{n}@node.example"),
+            x25519_pk: [n; 32],
+            ed25519_spk: [n + 1; 32],
+            since: u64::from(n) + 2,
+            has_left: on,
+            removed: !on,
+            acked_version: u64::from(n) + 3,
+            added_at: u64::from(n) + 4,
+            notice_due: on,
+            last_try_at: u64::from(n) + 5,
+        }
+    }
+
+    #[test]
+    fn groups_come_back_as_they_were_stored() {
+        let store = store();
+        assert!(store.insert(&group(9)).unwrap());
+        assert!(store.insert(&group(1)).unwrap());
+        assert_eq!(store.get(&[9; 16]).unwrap(), Some(group(9)));
+        assert_eq!(store.list().unwrap(), [group(9), group(1)]);
+        assert_eq!(store.get(&[8; 16]).unwrap(), None);
+    }
+
+    #[test]
+    fn every_state_is_stored() {
+        let store = store();
+        store.insert(&group(1)).unwrap();
+        for state in GroupState::ALL {
+            store.update(&[1; 16], |g| g.state = state).unwrap();
+            assert_eq!(store.get(&[1; 16]).unwrap().unwrap().state, state);
+        }
+    }
+
+    #[test]
+    fn insert_does_not_replace_a_group() {
+        let store = store();
+        store.insert(&group(1)).unwrap();
+        let mut other = group(1);
+        other.name = "Other".to_string();
+        other.members.clear();
+        assert!(!store.insert(&other).unwrap());
+        assert_eq!(store.get(&[1; 16]).unwrap(), Some(group(1)));
+    }
+
+    #[test]
+    fn update_replaces_the_group_and_its_members_only() {
+        let store = store();
+        store.insert(&group(1)).unwrap();
+        store.insert(&group(2)).unwrap();
+        let mut expected = group(1);
+        expected.name = "Lunch".to_string();
+        expected.version = 5;
+        expected.state = GroupState::Closed;
+        expected.changed_at = 50;
+        expected.ack_due = false;
+        expected.ask_due = true;
+        expected.last_ask_at = 60;
+        expected.members = vec![member(40, false)];
+        let answer = store
+            .update(&[1; 16], |g| {
+                *g = expected.clone();
+                "done"
+            })
+            .unwrap();
+        assert_eq!(answer, Some("done"));
+        assert_eq!(store.list().unwrap(), [expected, group(2)]);
+        assert_eq!(store.update(&[7; 16], |_| ()).unwrap(), None);
+    }
+
+    /// Two members with one key cannot be stored, and a write that fails
+    /// must not leave half a group behind.
+    #[test]
+    fn a_failed_update_changes_nothing() {
+        let store = store();
+        store.insert(&group(1)).unwrap();
+        let failed = store.update(&[1; 16], |g| {
+            g.version = 99;
+            g.members = vec![member(30, true), member(30, true)];
+        });
+        assert!(failed.is_err());
+        assert_eq!(store.get(&[1; 16]).unwrap(), Some(group(1)));
+    }
+}
