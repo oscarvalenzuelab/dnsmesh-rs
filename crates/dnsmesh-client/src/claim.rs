@@ -149,25 +149,14 @@ impl DmpClient {
     /// looks identical to success.
     pub async fn send_message_with_claim(
         &self,
-        recipient_username: &str,
+        recipient: &str,
         plaintext: &[u8],
         provider_zones: &[&str],
     ) -> Result<ClaimSend, ClientError> {
-        let msg_id = self.send_message(recipient_username, plaintext).await?;
-        // Re-derive the recipient_id from the contact store so we can
-        // emit the claim under the right routing label.
-        let stored = self
-            .contacts
-            .get_contact(recipient_username)?
-            .ok_or_else(|| ClientError::ContactNotFound {
-                username: recipient_username.to_string(),
-            })?;
-        let contact = Contact {
-            username: stored.username,
-            x25519_pk: stored.x25519_pk,
-            ed25519_spk: stored.ed25519_spk,
-            domain: stored.domain,
-        };
+        // Resolved once, so the message and its claims cannot end up
+        // addressed to different people.
+        let contact = self.resolve_contact(recipient)?;
+        let msg_id = self.send_to_contact(&contact, plaintext).await?;
         let recipient_id = derive_user_id(&contact.x25519_pk);
         // `slot_for_msg_id` returns a u32 because the manifest helpers
         // build DNS labels from it; ClaimRecord.slot is u8 because

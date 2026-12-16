@@ -54,7 +54,78 @@ impl Contact {
     }
 }
 
+/// Canonical spelling of a zone: lowercase, no surrounding space, no
+/// trailing dot. DNS names compare case-insensitively.
+fn canonical_zone(zone: &str) -> String {
+    zone.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 impl DmpClient {
+    /// Canonical zone of a stored or supplied contact. Empty means our own
+    /// zone, which is what rows written before the zone column existed hold.
+    fn contact_zone(&self, domain: &str) -> String {
+        let zone = canonical_zone(domain);
+        if zone.is_empty() {
+            canonical_zone(&self.domain)
+        } else {
+            zone
+        }
+    }
+
+    /// The stored row for `username` in `zone` (already canonical), if any.
+    /// A row spelled canonically wins over a legacy spelling of the same zone.
+    fn stored_contact(
+        &self,
+        username: &str,
+        zone: &str,
+    ) -> Result<Option<StoredContact>, ClientError> {
+        if let Some(exact) = self.contacts.get_contact(username, zone)? {
+            return Ok(Some(exact));
+        }
+        Ok(self
+            .contacts
+            .find_contacts(username)?
+            .into_iter()
+            .find(|c| self.contact_zone(&c.domain) == zone))
+    }
+
+    /// Find the pinned contact a caller means by `recipient`.
+    ///
+    /// `user@host` names exactly one contact. A bare `user` works while only
+    /// one zone has that username, and is refused when several do.
+    pub(crate) fn resolve_contact(&self, recipient: &str) -> Result<Contact, ClientError> {
+        let not_found = || ClientError::ContactNotFound {
+            username: recipient.to_string(),
+        };
+        let (username, zone) = if let Some((user, host)) = parse_address(recipient) {
+            let zone = canonical_zone(&host);
+            (user, zone)
+        } else {
+            let mut zones: Vec<String> = self
+                .contacts
+                .find_contacts(recipient)?
+                .iter()
+                .map(|c| self.contact_zone(&c.domain))
+                .collect();
+            zones.sort();
+            zones.dedup();
+            if zones.len() > 1 {
+                return Err(ClientError::AmbiguousContact {
+                    username: recipient.to_string(),
+                    addresses: zones.iter().map(|z| format!("{recipient}@{z}")).collect(),
+                });
+            }
+            (recipient.to_string(), zones.pop().ok_or_else(not_found)?)
+        };
+        let stored = self
+            .stored_contact(&username, &zone)?
+            .ok_or_else(not_found)?;
+        Ok(Contact {
+            domain: zone,
+            ..Contact::from_stored(stored)
+        })
+    }
+
     /// Fetch and verify another user's [`IdentityRecord`].
     ///
     /// `address` must be in the form `user@host`; the DNS query is sent to
@@ -163,19 +234,50 @@ impl DmpClient {
 
     /// Pin `contact` to the local contact store.
     ///
-    /// Returns `true` if this is the first time we've pinned this username,
+    /// Returns `true` if this is the first time we've pinned this address,
     /// `false` if the existing entry was overwritten with the supplied keys.
+    /// The same username in another zone is a separate contact.
     ///
     /// The `async` here is API-stable scaffolding for the eventual move to
     /// `spawn_blocking` for the sqlite write.
     // unknown_lints keeps this compiling on toolchains older than the one that
     // introduced unused_async_trait_impl (Rust 1.98).
     #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn add_contact(&self, contact: Contact) -> Result<bool, ClientError> {
-        let existing = self.contacts.get_contact(&contact.username)?;
-        let newly_added = existing.is_none();
+    pub async fn add_contact(&self, mut contact: Contact) -> Result<bool, ClientError> {
+        contact.domain = self.contact_zone(&contact.domain);
+        let existing = self.stored_contact(&contact.username, &contact.domain)?;
+        if let Some(old) = &existing {
+            if old.domain != contact.domain {
+                self.contacts
+                    .set_contact_domain(&old.username, &old.domain, &contact.domain)?;
+            }
+        }
         self.contacts.add_contact(contact.to_new_contact())?;
-        Ok(newly_added)
+        Ok(existing.is_none())
+    }
+
+    /// Remove a pinned contact, given as for [`Self::send_message`].
+    ///
+    /// Returns `false` if there was no such contact. A bare username shared
+    /// by several contacts is refused rather than removing one of them.
+    // unknown_lints keeps this compiling on toolchains older than the one that
+    // introduced unused_async_trait_impl (Rust 1.98).
+    #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn remove_contact(&self, recipient: &str) -> Result<bool, ClientError> {
+        let contact = match self.resolve_contact(recipient) {
+            Ok(contact) => contact,
+            Err(ClientError::ContactNotFound { .. }) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        // A legacy spelling of the same zone may sit beside the canonical
+        // row; leaving it would bring the contact back.
+        let mut removed = false;
+        for row in self.contacts.find_contacts(&contact.username)? {
+            if self.contact_zone(&row.domain) == contact.domain {
+                removed |= self.contacts.remove_contact(&row.username, &row.domain)?;
+            }
+        }
+        Ok(removed)
     }
 
     /// List every pinned contact, sorted alphabetically.

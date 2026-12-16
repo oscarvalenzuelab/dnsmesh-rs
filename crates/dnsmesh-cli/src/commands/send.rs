@@ -42,7 +42,6 @@ pub async fn run(
     let client = &built.client;
 
     let (recipient_addr, body) = pick_inputs(&args)?;
-    let recipient_username = resolve_recipient_username(&recipient_addr);
 
     // Cross-zone hint: when the recipient lives in a zone different
     // from ours AND the operator hasn't explicitly opted into the
@@ -66,7 +65,7 @@ pub async fn run(
     // msg_id, a claim send also reports which provider zones refused.
     let send_result = if args.claim_via.is_empty() {
         client
-            .send_message(&recipient_username, &body)
+            .send_message(&recipient_addr, &body)
             .await
             .map(|msg_id| ClaimSend {
                 msg_id,
@@ -77,7 +76,7 @@ pub async fn run(
         // into refs without an extra allocation per element.
         let provider_refs: Vec<&str> = args.claim_via.iter().map(String::as_str).collect();
         client
-            .send_message_with_claim(&recipient_username, &body, &provider_refs)
+            .send_message_with_claim(&recipient_addr, &body, &provider_refs)
             .await
     };
     // Replying to a sender you accepted (but didn't trust) lands here.
@@ -249,21 +248,9 @@ fn pick_inputs(args: &SendArgs) -> Result<(String, Vec<u8>)> {
     Ok((recipient, body))
 }
 
-/// `client.send_message` keys contacts by username. If the address
-/// includes `@host` we strip it; bare usernames pass through unchanged.
-fn resolve_recipient_username(address: &str) -> String {
-    parse_address(address).map_or_else(|| address.to_string(), |(user, _)| user)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resolve_recipient_strips_host_part() {
-        assert_eq!(resolve_recipient_username("alice@mesh.local"), "alice");
-        assert_eq!(resolve_recipient_username("alice"), "alice");
-    }
 
     /// `warn_cross_zone_first_contact` is a stderr-side-effect; we
     /// can't capture it here without restructuring. The contract

@@ -43,12 +43,22 @@ pub enum ClientError {
         name: String,
     },
 
-    /// `add_contact` / `send_message` referenced a username that is not in
-    /// the local contact store.
+    /// `send_message` was given a username or address that is not in the
+    /// local contact store.
     #[error("contact {username:?} is not pinned")]
     ContactNotFound {
+        /// The username or address the caller asked for.
+        username: String,
+    },
+
+    /// A bare username matched contacts in more than one zone. Guessing
+    /// would risk sending a private message to the wrong person.
+    #[error("{username:?} matches more than one contact ({}); use the full address", addresses.join(", "))]
+    AmbiguousContact {
         /// The username the caller asked for.
         username: String,
+        /// Every pinned address with that username.
+        addresses: Vec<String>,
     },
 
     /// `send_message` could not publish a chunk or the manifest TXT record

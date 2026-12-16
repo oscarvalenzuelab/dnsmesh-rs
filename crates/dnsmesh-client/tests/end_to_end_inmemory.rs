@@ -1459,3 +1459,127 @@ async fn slot_walks_survive_lookups_finishing_out_of_order() {
     let inbox = bob.receive_messages().await.unwrap();
     assert_eq!(inbox.len(), 4);
 }
+
+/// Two people can share a username on different nodes. Both must stay
+/// pinned, and a full address must reach exactly the one it names.
+#[tokio::test]
+async fn same_username_in_two_zones_reaches_the_right_person() {
+    let store = Arc::new(InMemoryDnsStore::new());
+    let sender = make_client_in_zone("sam", "home.zone", store.clone()).await;
+    // Different zones derive different keys only if the passphrase or salt
+    // differ, so build the second one by hand.
+    let ana_a = make_client_in_zone("ana", "a.zone", store.clone()).await;
+    let ana_b = DmpClient::new(DmpClientConfig {
+        username: "ana".to_string(),
+        passphrase: "another-person-entirely".to_string(),
+        domain: "b.zone".to_string(),
+        kdf_salt: Some(salt("ana-b")),
+        db_path: None,
+        writer: store.clone(),
+        reader: store.clone(),
+        rotation_chain_enabled: false,
+    })
+    .await
+    .unwrap();
+    for c in [&sender, &ana_a, &ana_b] {
+        c.publish_identity(false).await.unwrap();
+    }
+    for address in ["ana@a.zone", "ana@b.zone"] {
+        let contact = sender.fetch_identity(address).await.unwrap();
+        assert!(sender.add_contact(contact).await.unwrap(), "{address}");
+    }
+    assert_eq!(sender.list_contacts().await.unwrap().len(), 2);
+    for c in [&ana_a, &ana_b] {
+        let contact = c.fetch_identity("sam@home.zone").await.unwrap();
+        c.add_contact(contact).await.unwrap();
+    }
+
+    sender
+        .send_message("ana@a.zone", b"for ana at a")
+        .await
+        .unwrap();
+    sender
+        .send_message_with_claim("ana@B.zone.", b"for ana at b", &["home.zone"])
+        .await
+        .unwrap();
+
+    let bodies = |msgs: Vec<dnsmesh_client::InboxMessage>| {
+        msgs.into_iter().map(|m| m.plaintext).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bodies(ana_a.receive_messages().await.unwrap()),
+        [b"for ana at a"]
+    );
+    assert_eq!(
+        bodies(ana_b.receive_messages().await.unwrap()),
+        [b"for ana at b"]
+    );
+
+    // A bare username no longer says who is meant.
+    for err in [
+        sender.send_message("ana", b"who?").await.unwrap_err(),
+        sender.remove_contact("ana").await.unwrap_err(),
+    ] {
+        match err {
+            dnsmesh_client::ClientError::AmbiguousContact { addresses, .. } => {
+                assert_eq!(addresses, ["ana@a.zone", "ana@b.zone"]);
+            }
+            other => panic!("expected AmbiguousContact, got {other:?}"),
+        }
+    }
+    // An address nobody pinned must not fall back to a namesake.
+    assert!(matches!(
+        sender.send_message("ana@c.zone", b"x").await.unwrap_err(),
+        dnsmesh_client::ClientError::ContactNotFound { .. }
+    ));
+
+    assert!(sender.remove_contact("ana@a.zone").await.unwrap());
+    assert!(!sender.remove_contact("ana@a.zone").await.unwrap());
+    let left = sender.list_contacts().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].domain, "b.zone");
+    sender.send_message("ana", b"only one now").await.unwrap();
+}
+
+/// Rows from before the zone column hold an empty zone, meaning "my own".
+/// They must keep working by full address and must not turn into a duplicate.
+#[tokio::test]
+async fn legacy_contact_without_a_zone_is_the_own_zone_contact() {
+    use dnsmesh_storage::{ContactStore, NewContact, OpenedDb};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dmp.sqlite");
+    let store = Arc::new(InMemoryDnsStore::new());
+    let sam = DmpClient::new(DmpClientConfig {
+        username: "sam".to_string(),
+        passphrase: "passphrase-for-sam".to_string(),
+        domain: "home.zone".to_string(),
+        kdf_salt: Some(salt("sam")),
+        db_path: Some(path.clone()),
+        writer: store.clone(),
+        reader: store.clone(),
+        rotation_chain_enabled: false,
+    })
+    .await
+    .unwrap();
+    let bob = make_client_in_zone("bob", "home.zone", store.clone()).await;
+    bob.publish_identity(false).await.unwrap();
+    let pinned = sam.fetch_identity("bob@home.zone").await.unwrap();
+    ContactStore::new(OpenedDb::open(&path, sam.storage_key().as_ref()).unwrap())
+        .add_contact(NewContact {
+            username: "bob",
+            x25519_pk: &pinned.x25519_pk,
+            ed25519_spk: &pinned.ed25519_spk,
+            require_signing_key: false,
+            domain: "",
+        })
+        .unwrap();
+
+    sam.send_message("bob@home.zone", b"hi").await.unwrap();
+    assert_eq!(bob.receive_messages().await.unwrap().len(), 1);
+
+    assert!(!sam.add_contact(pinned).await.unwrap(), "already pinned");
+    let listed = sam.list_contacts().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].domain, "home.zone");
+}
