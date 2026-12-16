@@ -1689,14 +1689,17 @@ async fn message_lifetime_reaches_the_manifest_and_the_claim() {
         assert_eq!(m.exp - m.ts, ttl);
         // The recipient also checks the expiry inside the message itself.
         let key = msg_key(&sent.msg_id, &bob_id, &m.sender_spk);
-        let chunk = chunk_domain(&key, 0, "mesh.local");
-        let records = store.query_txt_record(&chunk).await.unwrap().unwrap();
-        let wire = B64
-            .decode(records[0].rsplit_once("d=").unwrap().1)
-            .unwrap();
-        let block = MessageChunker::new(true).unwrap_block(&wire).unwrap();
-        assert_eq!(m.data_chunks, 1, "one chunk must hold the whole message");
-        let whole = erasure::decode(&[(0, &block)], 1, m.total_chunks as usize).unwrap();
+        let mut blocks = Vec::new();
+        for n in 0..m.data_chunks {
+            let chunk = chunk_domain(&key, n, "mesh.local");
+            let records = store.query_txt_record(&chunk).await.unwrap().unwrap();
+            let wire = B64
+                .decode(records[0].rsplit_once("d=").unwrap().1)
+                .unwrap();
+            blocks.push(MessageChunker::new(true).unwrap_block(&wire).unwrap());
+        }
+        let shares: Vec<_> = blocks.iter().map(Vec::as_slice).enumerate().collect();
+        let whole = erasure::decode(&shares, blocks.len(), m.total_chunks as usize).unwrap();
         let inner = DMPMessage::from_bytes(&whole).unwrap().header;
         assert_eq!(inner.timestamp + u64::from(inner.ttl), m.exp);
         let slot = u8::try_from(slot_for_msg_id(&sent.msg_id)).unwrap();
