@@ -101,7 +101,7 @@ dnsmesh identity publish [--ttl <seconds>]
 
 Generate and publish a fresh pool of one-time X25519 prekeys.
 Senders consume one prekey per first message and the matching
-private key is deleted on successful decrypt — that's where the
+private key is deleted ten minutes after it was first used — that's where the
 forward-secrecy property comes from for prekey-consumed messages.
 
 ```sh
@@ -214,7 +214,7 @@ dnsmesh send -t < message.eml
 | `-t` | Read the recipient list from RFC 5322 `To:` / `Cc:` / `Bcc:` headers in stdin. This is the sendmail-compatible mode used by `mutt` / `neomutt`. Positional addresses are accepted-and-ignored as a sendmail suppression list. |
 | `--subject <s>` | RFC 5322 subject line passthrough (no-op for plain bodies). |
 | `--from <addr>` | Override the From: header. Default: this identity's pinned address. |
-| `--ttl <seconds>` | How long the message waits for the recipient, 300 to 85800. After that it can no longer be read. Default: 3600 (one hour). |
+| `--ttl <seconds>` | How long the message waits for the recipient, 300 to 85800. After that it can no longer be fetched. Default: 3600 (one hour). |
 
 Write the recipient as `user@host`. A plain username works only while a
 single contact has it.

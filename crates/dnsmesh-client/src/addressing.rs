@@ -81,7 +81,7 @@ pub fn chunk_domain(msg_key: &str, chunk_num: u32, zone: &str) -> String {
 pub const SLOT_COUNT: u32 = 10;
 
 /// How long a message waits for its recipient unless the sender says
-/// otherwise: one hour. After that the recipient can no longer read it.
+/// otherwise: one hour. After that the recipient can no longer fetch it.
 pub const DEFAULT_TTL_SECONDS: u64 = 3_600;
 
 /// Shortest lifetime a sender may ask for. Resolvers can serve an old answer

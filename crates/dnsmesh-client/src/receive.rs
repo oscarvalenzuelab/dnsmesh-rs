@@ -24,7 +24,7 @@
 //!   anywhere — manifest-zone integrity is the load-bearing security
 //!   property.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -127,25 +127,12 @@ impl DmpClient {
     /// accepted (TOFU mode).
     ///
     /// On a successful decrypt the replay cache learns the
-    /// `(sender_spk, msg_id)` pair and the consumed prekey (if any)
-    /// is deleted from the local prekey store — that's the
-    /// forward-secrecy property: once consumed, a later compromise of
-    /// the long-term key cannot recover this message's session.
-    ///
-    /// Prekeys are deleted once the whole pass is done, not message by
-    /// message: senders pick them at random, so two waiting messages may
-    /// share one.
+    /// `(sender_spk, msg_id)` pair and the prekey it used (if any) is
+    /// retired: unpublished now and deleted from the local store ten
+    /// minutes later. That is the forward-secrecy property: after that, a
+    /// compromise of the long-term key cannot recover this message.
     pub async fn receive_messages(&self) -> Result<Vec<InboxMessage>, ClientError> {
-        let mut used_prekeys = BTreeSet::new();
-        let result = self.poll_slots(&mut used_prekeys).await;
-        self.consume_prekeys(used_prekeys).await;
-        result
-    }
-
-    async fn poll_slots(
-        &self,
-        used_prekeys: &mut BTreeSet<u32>,
-    ) -> Result<Vec<InboxMessage>, ClientError> {
+        self.prekeys.cleanup_expired()?;
         // Pinned-contact set drives the TOFU vs. strict-pin decision.
         // Re-built every call so a contact pinned between two
         // receive_messages() invocations takes effect immediately.
@@ -271,7 +258,7 @@ impl DmpClient {
                         Some(manifest.exp),
                     )?;
                     if manifest.prekey_id != NO_PREKEY {
-                        used_prekeys.insert(manifest.prekey_id);
+                        self.retire_prekey(manifest.prekey_id).await;
                     }
                     if quarantine {
                         // Pinned-contacts mode + un-pinned + un-blocked
@@ -306,79 +293,33 @@ impl DmpClient {
         Ok(results)
     }
 
-    /// Delete every prekey a receive pass used.
-    pub(crate) async fn consume_prekeys(&self, used: BTreeSet<u32>) {
-        for prekey_id in used {
-            self.consume_prekey_with_dns(prekey_id).await;
-        }
-    }
-
-    /// Delete a consumed prekey both locally (sqlite row, the actual
-    /// forward-secrecy guarantee) and from the published TXT RRset
-    /// (best-effort cleanup so a future sender doesn't pick a prekey
-    /// whose scalar we've already wiped).
+    /// Retire a prekey that opened a message: start its short grace period
+    /// in the local store, then delete the record we published so senders
+    /// stop picking it.
     ///
-    /// Mirrors Python `_consume_prekey`. Failures of the DNS delete
-    /// are logged via `tracing::warn!` but do not block delivery —
-    /// the message has already decrypted and the user shouldn't see
-    /// a delivery failure for a DNS-cleanup hiccup. The published
-    /// record will rot out at its TTL boundary regardless.
-    async fn consume_prekey_with_dns(&self, prekey_id: u32) {
-        // 1. Look up the wire bytes published for this prekey before
-        //    we drop the local row. record_wire is set at publish time
-        //    by `refresh_prekeys`; if it's missing the row predates
-        //    that wiring or never made it onto the writer.
+    /// Failures are logged and do not block delivery. A record that could
+    /// not be deleted stays published until its server drops it.
+    pub(crate) async fn retire_prekey(&self, prekey_id: u32) {
+        if let Err(e) = self.prekeys.retire(prekey_id) {
+            tracing::warn!(prekey_id, error = %e, "used prekey could not be retired");
+        }
+        // `refresh_prekeys` stores the published bytes. Deleting by value
+        // removes this one record and leaves the rest of the pool.
         let wire = match self.prekeys.get_wire(prekey_id) {
-            Ok(w) => w,
+            Ok(Some(wire)) => wire,
+            Ok(None) => return,
             Err(e) => {
-                tracing::warn!(
-                    prekey_id,
-                    error = %e,
-                    "consume_prekey: wire lookup failed; skipping DNS delete",
-                );
-                None
+                tracing::warn!(prekey_id, error = %e, "published prekey lookup failed");
+                return;
             }
         };
-
-        // 2. Best-effort DNS delete of the exact TXT we published.
-        //    Passing `Some(&wire)` matches Python's `value=wire` so we
-        //    only remove the one record we own, not the entire RRset.
-        if let Some(wire_record) = wire {
-            let name = prekey_rrset_name(&self.username, &self.domain);
-            match self
-                .writer
-                .delete_txt_record(&name, Some(&wire_record))
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::warn!(
-                        prekey_id,
-                        name,
-                        "consume_prekey: writer reported no TXT removed",
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        prekey_id,
-                        name,
-                        error = %e,
-                        "consume_prekey: DNS delete failed; record will rot at TTL",
-                    );
-                }
+        let name = prekey_rrset_name(&self.username, &self.domain);
+        match self.writer.delete_txt_record(&name, Some(&wire)).await {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(prekey_id, name, "used prekey was not unpublished"),
+            Err(e) => {
+                tracing::warn!(prekey_id, name, error = %e, "used prekey was not unpublished");
             }
-        }
-
-        // 3. Local delete is the security guarantee. Even if step 2
-        //    failed, after this point neither this process nor a
-        //    later attacker with the long-term key can recover the
-        //    prekey scalar.
-        if let Err(e) = self.prekeys.consume(prekey_id) {
-            tracing::warn!(
-                prekey_id,
-                error = %e,
-                "consume_prekey: local sqlite consume failed; row may be retained",
-            );
         }
     }
 

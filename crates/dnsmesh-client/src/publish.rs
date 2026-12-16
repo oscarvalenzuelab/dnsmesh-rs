@@ -78,8 +78,8 @@ impl DmpClient {
             if !ok {
                 continue;
             }
-            // Remember the wire bytes so a future `consume` (phase 2B) can
-            // DELETE the matching record from the writer.
+            // Remember the wire bytes so the matching record can be deleted
+            // from the writer once the prekey is used.
             self.prekeys.record_wire(entry.prekey.prekey_id, &wire)?;
             published = published.saturating_add(1);
         }
@@ -156,9 +156,23 @@ mod tests {
             );
         }
         // wire-record persistence: every live prekey id should round-trip through
-        // get_wire so consume() can DELETE the right TXT.
+        // get_wire so the right TXT is deleted once the prekey is used.
         for id in client.prekeys.list_live_ids().unwrap() {
             assert!(client.prekeys.get_wire(id).unwrap().is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn opening_a_message_retires_its_prekey() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let bob = make_client("bob", store).await;
+        bob.publish_identity(false).await.unwrap();
+        bob.refresh_prekeys(1, 3600).await.unwrap();
+        let contact = bob.fetch_identity("bob@mesh.local").await.unwrap();
+        bob.add_contact(contact).await.unwrap();
+        bob.send_message("bob@mesh.local", b"hi").await.unwrap();
+        assert_eq!(bob.prekeys.count_live().unwrap(), 1);
+        assert_eq!(bob.receive_messages().await.unwrap().len(), 1);
+        assert_eq!(bob.prekeys.count_live().unwrap(), 0);
     }
 }

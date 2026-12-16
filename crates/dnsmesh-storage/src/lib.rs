@@ -4,8 +4,8 @@
 //! default) holding four tables:
 //!
 //!   - [`prekeys::PrekeyStore`]   — one-time X25519 prekey *private*
-//!     halves. The forward-secrecy fix (delete on `consume`) lives
-//!     here; see the module docs for the rationale.
+//!     halves. A used prekey is deleted soon after, which is
+//!     what gives forward secrecy; see the module docs.
 //!   - [`intro_queue::IntroQueue`] — quarantined first-contact messages
 //!     awaiting user accept/reject in the CLI.
 //!   - [`replay_cache::ReplayCache`] — `(sender_spk, msg_id)` dedup with
@@ -36,7 +36,7 @@ pub use connection::{default_db_path, OpenedDb};
 pub use contacts::{Contact, ContactStore, NewContact};
 pub use error::StorageError;
 pub use intro_queue::{IntroQueue, NewIntro, PendingIntro};
-pub use prekeys::{GeneratedPrekey, PrekeyStore, PREKEY_GRACE_SECONDS};
+pub use prekeys::{GeneratedPrekey, PrekeyStore, PREKEY_GRACE_SECONDS, USED_PREKEY_GRACE_SECONDS};
 pub use replay_cache::{ReplayCache, DEFAULT_TTL_SECS};
 
 /// Crate version, used by health-check / `dnsmesh --version` style code.

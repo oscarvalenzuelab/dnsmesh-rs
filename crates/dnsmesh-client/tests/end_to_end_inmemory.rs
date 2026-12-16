@@ -491,11 +491,10 @@ async fn second_receive_does_not_double_quarantine() {
 #[tokio::test]
 async fn receive_consumes_published_prekey_record() {
     // When receive successfully decrypts a message that used a
-    // recipient prekey, both the local sqlite row AND the published
-    // TXT record must drop. Without the DNS delete, future senders
-    // would still pick that prekey from the live RRset and encrypt
-    // to a public key whose secret has been wiped — making every
-    // subsequent message undecryptable.
+    // recipient prekey, the published TXT record must drop. Without the
+    // DNS delete, future senders would still pick that prekey and encrypt
+    // to a public key whose secret is about to be wiped, so their
+    // messages could not be opened.
     let store = Arc::new(InMemoryDnsStore::new());
 
     let alice = make_client("alice-pkc", store.clone()).await;
@@ -539,7 +538,7 @@ async fn receive_consumes_published_prekey_record() {
     assert_eq!(
         after.len(),
         2,
-        "consume_prekey must DELETE the published TXT in addition to the local row",
+        "using a prekey must delete its published TXT",
     );
 }
 
@@ -1699,7 +1698,7 @@ async fn message_lifetime_reaches_the_manifest_and_the_claim() {
         let shares: Vec<_> = blocks.iter().map(Vec::as_slice).enumerate().collect();
         let whole = erasure::decode(&shares, blocks.len(), m.total_chunks as usize).unwrap();
         let inner = DMPMessage::from_bytes(&whole).unwrap().header;
-        assert_eq!(inner.timestamp + u64::from(inner.ttl), m.exp);
+        assert_eq!((inner.timestamp, u64::from(inner.ttl)), (m.ts, ttl));
         let slot = u8::try_from(slot_for_msg_id(&sent.msg_id)).unwrap();
         let name = claim_rrset_name(&bob_id, slot, "provider.zone").unwrap();
         let records = store.query_txt_record(&name).await.unwrap().unwrap();
@@ -1851,8 +1850,8 @@ async fn messages_waiting_on_the_same_prekey_all_open() {
     texts.sort();
     assert_eq!(texts, [&b"one"[..], b"three", b"two"]);
 
-    // Gone from DNS, and gone for good: a message to a stale copy of the
-    // prekey no longer opens.
+    // Unpublished at once, but a sender with a minute-old copy of the pool
+    // can still reach bob.
     let left = store.query_txt_record(&pool).await.unwrap();
     assert!(left.unwrap_or_default().is_empty());
     assert!(store
@@ -1863,5 +1862,7 @@ async fn messages_waiting_on_the_same_prekey_all_open() {
         .send_message("bob-share@mesh.local", b"late")
         .await
         .unwrap();
-    assert!(bob.receive_messages().await.unwrap().is_empty());
+    let late = bob.receive_messages().await.unwrap();
+    assert_eq!(late.len(), 1);
+    assert_eq!(late[0].plaintext, b"late");
 }

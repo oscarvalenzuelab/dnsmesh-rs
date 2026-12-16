@@ -111,9 +111,10 @@ fn persists_across_reopen() {
         prekeys.get_wire(prekey_ids[0]).unwrap().as_deref(),
         Some("v=dmp1;t=prekey;d=AAAA"),
     );
-    // Forward-secrecy fix: consume() removes the row.
-    assert!(prekeys.consume(prekey_ids[1]).unwrap());
-    assert!(prekeys.get_private_key(prekey_ids[1]).unwrap().is_none());
+    // A used prekey is no longer live, though still readable for a while.
+    assert!(prekeys.retire(prekey_ids[1]).unwrap());
+    assert!(!prekeys.list_live_ids().unwrap().contains(&prekey_ids[1]));
+    assert!(prekeys.get_private_key(prekey_ids[1]).unwrap().is_some());
 
     // Intro queue: the entry is still pending under the same id.
     let pending = intros.list_pending().unwrap();

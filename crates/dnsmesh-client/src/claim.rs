@@ -27,7 +27,7 @@
 //! `dmp/client/claim_routing.py`) lives at the heartbeat layer and
 //! belongs to a future milestone — callers pass pre-ranked zones in.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use dnsmesh_core::claim::{claim_rrset_name, ClaimRecord, MAX_SLOT};
 use dnsmesh_core::crypto::derive_user_id;
@@ -273,23 +273,13 @@ impl DmpClient {
         &self,
         provider_zone: &str,
     ) -> Result<Vec<InboxMessage>, ClientError> {
-        let mut used_prekeys = BTreeSet::new();
-        let result = self.poll_claims(provider_zone, &mut used_prekeys).await;
-        self.consume_prekeys(used_prekeys).await;
-        result
-    }
-
-    async fn poll_claims(
-        &self,
-        provider_zone: &str,
-        used_prekeys: &mut BTreeSet<u32>,
-    ) -> Result<Vec<InboxMessage>, ClientError> {
         if provider_zone.is_empty() {
             return Err(ClientError::InvalidConfig(
                 "receive_via_claim: provider_zone must not be empty".to_string(),
             ));
         }
 
+        self.prekeys.cleanup_expired()?;
         let listed = self.list_contacts().await?;
         let pinned: HashSet<[u8; 32]> = listed.iter().map(|c| c.ed25519_spk).collect();
         let tofu_mode = pinned.is_empty();
@@ -371,7 +361,7 @@ impl DmpClient {
                     Some(manifest.exp),
                 )?;
                 if manifest.prekey_id != dnsmesh_core::manifest::NO_PREKEY {
-                    used_prekeys.insert(manifest.prekey_id);
+                    self.retire_prekey(manifest.prekey_id).await;
                 }
                 if quarantine {
                     let _ = self.intro_queue.enqueue(NewIntro {
