@@ -32,6 +32,13 @@ use crate::error::StorageError;
 /// surfaces the exhaustion as a real error rather than `RuntimeError`.
 const MAX_PREKEY_ID_RETRIES: u32 = 16;
 
+/// How long a private half stays usable after its prekey expires.
+///
+/// A sender may pick a prekey seconds before it expires, and the message can
+/// then wait this long for the recipient. Senders stop picking the prekey at
+/// its expiry; only the recipient's copy outlives it.
+pub const PREKEY_GRACE_SECONDS: u64 = 86_400;
+
 /// A freshly-generated prekey + its private half, returned by
 /// [`PrekeyStore::generate_pool`].
 ///
@@ -185,21 +192,20 @@ impl PrekeyStore {
     }
 
     /// Return the private key for `prekey_id`, or `None` if absent or
-    /// expired.
+    /// more than [`PREKEY_GRACE_SECONDS`] past its expiry.
     ///
     /// The returned bytes are wrapped in `Zeroizing` so the heap buffer
-    /// is wiped on drop. Match the Python contract: a prekey that has
-    /// passed its `exp` is treated as not-found rather than returned.
+    /// is wiped on drop.
     pub fn get_private_key(
         &self,
         prekey_id: u32,
     ) -> Result<Option<Zeroizing<[u8; X25519_KEY_LEN]>>, StorageError> {
-        let now = unix_now();
+        let cutoff = unix_now().saturating_sub(PREKEY_GRACE_SECONDS);
         let conn = self.conn.lock();
         let row: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT private_key FROM prekeys WHERE prekey_id = ?1 AND exp > ?2",
-                params![prekey_id, i64_secs(now)],
+                params![prekey_id, i64_secs(cutoff)],
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?;
@@ -266,13 +272,14 @@ impl PrekeyStore {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
-    /// Delete every expired prekey. Returns the number of rows removed.
+    /// Delete every prekey more than [`PREKEY_GRACE_SECONDS`] past its
+    /// expiry. Returns the number of rows removed.
     pub fn cleanup_expired(&self) -> Result<u64, StorageError> {
-        let now = unix_now();
+        let cutoff = unix_now().saturating_sub(PREKEY_GRACE_SECONDS);
         let conn = self.conn.lock();
         let removed = conn.execute(
             "DELETE FROM prekeys WHERE exp <= ?1",
-            params![i64_secs(now)],
+            params![i64_secs(cutoff)],
         )?;
         Ok(removed as u64)
     }
