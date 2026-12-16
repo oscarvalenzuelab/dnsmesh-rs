@@ -59,8 +59,11 @@ impl DnsRecordWriter for PacedWriter {
                 .publish_txt_record(name, value, ttl_seconds)
                 .await
             {
+                Ok(true) => return Ok(true),
+                // A writer for several servers answers `false` when too few
+                // of them took the record, also if that was a timeout.
+                Ok(false) => tracing::debug!(name, "write not taken, trying again"),
                 Err(e) => tracing::debug!(name, error = %e, "write failed, trying again"),
-                answered => return answered,
             }
             sleep(wait).await;
         }
@@ -108,6 +111,9 @@ mod tests {
             let mut fail = self.fail.lock();
             if *fail > 0 {
                 *fail -= 1;
+                if *fail % 2 == 1 {
+                    return Ok(false);
+                }
                 return Err(NetError::InvalidConfig("down".to_string()));
             }
             let mut bucket = self.bucket.lock();

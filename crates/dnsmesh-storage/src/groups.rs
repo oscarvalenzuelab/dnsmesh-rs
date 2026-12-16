@@ -141,6 +141,14 @@ impl GroupStore {
         Ok(true)
     }
 
+    /// Forget a group and its members.
+    pub fn delete(&self, group_id: &[u8; 16]) -> Result<(), StorageError> {
+        self.conn
+            .lock()
+            .execute("DELETE FROM groups WHERE group_id = ?1", params![group_id])?;
+        Ok(())
+    }
+
     /// Change a group in one transaction. `None` if there is no such group.
     ///
     /// Nothing is written when `change` leaves the group as it was. `change`
@@ -278,7 +286,7 @@ mod tests {
         GroupStore::new(OpenedDb::open_in_memory(&TEST_STORAGE_KEY).unwrap())
     }
 
-    /// Every field has its own value, so a swapped column shows.
+    /// Fields of one kind differ from each other, so a swapped column shows.
     fn group(id: u8) -> StoredGroup {
         StoredGroup {
             group_id: [id; 16],
@@ -291,7 +299,7 @@ mod tests {
             ack_due: true,
             ask_due: false,
             last_ask_at: 6,
-            members: vec![member(30, true), member(20, false)],
+            members: vec![member(30, true), member(20, false), member(10, true)],
         }
     }
 
@@ -305,7 +313,7 @@ mod tests {
             removed: !on,
             acked_version: u64::from(n) + 3,
             added_at: u64::from(n) + 4,
-            notice_due: on,
+            notice_due: n == 30 || n == 20,
             last_try_at: u64::from(n) + 5,
         }
     }
@@ -364,6 +372,21 @@ mod tests {
         assert_eq!(answer, Some("done"));
         assert_eq!(store.list().unwrap(), [expected, group(2)]);
         assert_eq!(store.update(&[7; 16], |_| ()).unwrap(), None);
+    }
+
+    #[test]
+    fn deleting_a_group_takes_its_members_and_no_others() {
+        let store = store();
+        store.insert(&group(1)).unwrap();
+        store.insert(&group(2)).unwrap();
+        store.delete(&[1; 16]).unwrap();
+        assert_eq!(store.list().unwrap(), [group(2)]);
+        let rows: i64 = store
+            .conn
+            .lock()
+            .query_row("SELECT count(*) FROM group_members", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 3);
     }
 
     /// Two members with one key cannot be stored, and a write that fails

@@ -79,7 +79,10 @@ pub struct ListedMember {
     pub since: u64,
 }
 
-/// Who is in a group. No members means the group is over for the reader.
+/// Who is in a group.
+///
+/// Without members the group is over for the reader. Such a list has no name
+/// either, since somebody who was removed has no business knowing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberList {
     /// Random number behind the group id. See [`group_id`].
@@ -121,7 +124,12 @@ impl MemberList {
     fn is_valid(&self) -> bool {
         let mut addresses = HashSet::new();
         let mut keys = HashSet::new();
-        clean_group_name(&self.name).as_deref() == Some(self.name.as_str())
+        let name_fits = if self.members.is_empty() {
+            self.name.is_empty()
+        } else {
+            clean_group_name(&self.name).as_deref() == Some(self.name.as_str())
+        };
+        name_fits
             && self.members.len() <= MAX_GROUP_MEMBERS
             && self.members.iter().all(|m| {
                 canonicalize_address(&m.address).as_deref() == Some(m.address.as_str())
@@ -226,7 +234,11 @@ mod tests {
     #[test]
     fn full_and_empty_lists_round_trip() {
         for people in [0, 1, 20] {
-            let list = list(people);
+            let mut list = list(people);
+            if people == 0 {
+                assert_eq!(list.to_bytes(), None, "no members, so no name");
+                list.name.clear();
+            }
             let bytes = list.to_bytes().unwrap();
             assert_eq!(MemberList::from_bytes(&bytes), Some(list));
         }
@@ -298,7 +310,7 @@ mod tests {
             MemberList::from_bytes(&replace(&[101; 32], &[100; 32])),
             None
         );
-        assert_eq!(MemberList::from_bytes(&replace(b"Ana", b"\nna")), None);
+        assert_eq!(MemberList::from_bytes(&replace(b"Ana", b"A\na")), None);
 
         // 21 members, each well formed.
         let mut bytes = list(20).to_bytes().unwrap();

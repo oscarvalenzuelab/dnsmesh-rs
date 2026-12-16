@@ -19,6 +19,8 @@ struct Server {
     store: InMemoryDnsStore,
     /// Writes to names holding this text fail.
     refuse: Mutex<Option<String>>,
+    /// Everything that was published, as name and value.
+    log: Mutex<Vec<(String, String)>>,
     /// Lookups of names holding this text find nothing.
     hide: Mutex<Option<String>>,
     writes: Mutex<usize>,
@@ -41,6 +43,7 @@ impl DnsRecordWriter for Server {
         {
             return Err(NetError::InvalidConfig("server is down".to_string()));
         }
+        self.log.lock().push((name.to_string(), value.to_string()));
         self.store.publish_txt_record(name, value, ttl).await
     }
 
@@ -533,9 +536,20 @@ async fn asking_after_a_removal_gets_the_last_list() {
     let server = Arc::new(Server::default());
     let (ana, bob, _kim, id) = friends(&server).await;
     ana.remove_group_member(&id, "bob@mesh.local").unwrap();
+    // The last list is sent, but bob cannot read it.
+    sync(&ana).await;
+    age(&ana, &id, RETRY_SECONDS);
+    let writes = *server.writes.lock();
+    sync(&ana).await;
+    assert_eq!(*server.writes.lock(), writes);
     send_raw(&bob, &ana, &id, 1, GroupKind::Ask, &[]).await;
     check(&ana).await;
+    let sent = server.log.lock().len();
     sync(&ana).await;
+    assert!(
+        server.log.lock().len() > sent,
+        "asking made her say it again"
+    );
     check(&bob).await;
     assert_eq!(only_group(&bob).state, GroupState::Closed);
 }
@@ -635,6 +649,7 @@ async fn closing_ends_the_group_for_everyone() {
     send_raw(&ana, &bob, &id, 2, GroupKind::List, &{
         let mut last = list_of(&stored);
         last.members.clear();
+        last.name.clear();
         last.to_bytes().unwrap()
     })
     .await;
@@ -886,30 +901,29 @@ async fn nothing_published_gives_the_group_away() {
     pin(&ana, &kim).await;
     pin(&bob, &ana).await;
     pin(&kim, &ana).await;
-    let before = server.store.list_names();
+    server.log.lock().clear();
     let id = ana.create_group("Dinner club", &["bob", "kim"]).unwrap().id;
+    ana.sync_groups(&["other.zone"]).await.unwrap();
     settle(&[&ana, &bob, &kim]).await;
     bob.leave_group(&id).unwrap();
     settle(&[&ana, &bob, &kim]).await;
 
+    let log = server.log.lock().clone();
+    assert!(log.iter().any(|(name, _)| name.starts_with("claim-")));
     let mut published = Vec::new();
-    for name in server.store.list_names() {
-        if before.contains(&name) {
-            continue;
-        }
-        for record in server.store.query_txt_record(&name).await.unwrap().unwrap() {
-            published.push(name.clone().into_bytes());
-            let data = record.rsplit("d=").next().unwrap_or(&record);
-            published.extend(STANDARD.decode(data).ok());
-            published.push(record.into_bytes());
-        }
+    for (name, record) in log {
+        let data = record.rsplit(';').next().unwrap_or(&record);
+        let data = data.strip_prefix("d=").unwrap_or(data);
+        published.push(STANDARD.decode(data).expect("every record is base64"));
+        published.push(name.into_bytes());
+        published.push(record.into_bytes());
     }
     let holds = |needle: &[u8]| {
         published
             .iter()
             .any(|p| p.windows(needle.len()).any(|w| w == needle))
     };
-    assert!(holds(&ana.my_spk()) || holds(hex::encode(ana.user_id()).as_bytes()));
+    assert!(holds(&ana.my_spk()));
     for secret in [
         &id[..],
         hex::encode(id).as_bytes(),
@@ -937,4 +951,290 @@ async fn syncing_can_be_spawned() {
     })
     .await
     .unwrap();
+}
+
+/// An empty list, as `owner` sends it to somebody who is out.
+fn last_list(owner: &DmpClient, id: &[u8; 16]) -> Vec<u8> {
+    let nonce = owner.group_store.get(id).unwrap().unwrap().nonce;
+    MemberList {
+        nonce,
+        name: String::new(),
+        members: Vec::new(),
+    }
+    .to_bytes()
+    .unwrap()
+}
+
+/// `list` with everyone's `since` set by `change`.
+fn edited(list: &[u8], change: impl Fn(&mut ListedMember)) -> Vec<u8> {
+    let mut list = MemberList::from_bytes(list).unwrap();
+    list.members.iter_mut().for_each(change);
+    list.to_bytes().unwrap()
+}
+
+/// Mail is read in no particular order.
+#[tokio::test(start_paused = true)]
+async fn a_removal_can_arrive_before_the_invite() {
+    for known in [false, true] {
+        let server = Arc::new(Server::default());
+        let ana = person("ana", &server).await;
+        let bob = person("bob", &server).await;
+        pin(&ana, &bob).await;
+        if known {
+            pin(&bob, &ana).await;
+        }
+        let id = ana.create_group("Club", &["bob"]).unwrap().id;
+        let first = current_list(&ana, &id);
+        send_raw(&ana, &bob, &id, 2, GroupKind::List, &last_list(&ana, &id)).await;
+        check(&bob).await;
+        send_raw(&ana, &bob, &id, 1, GroupKind::List, &first).await;
+        check(&bob).await;
+        assert_eq!(bob.groups().unwrap(), []);
+        sync(&bob).await;
+
+        // Being added after that does count.
+        let again = edited(&first, |m| m.since = 3);
+        send_raw(&ana, &bob, &id, 3, GroupKind::List, &again).await;
+        check(&bob).await;
+        let expected = if known {
+            GroupState::Joined
+        } else {
+            GroupState::Invited
+        };
+        assert_eq!(only_group(&bob).state, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_an_unknown_group_is_forgotten_after_two_days() {
+    let server = Arc::new(Server::default());
+    let ana = person("ana", &server).await;
+    let bob = person("bob", &server).await;
+    pin(&ana, &bob).await;
+    let id = ana.create_group("Club", &["bob"]).unwrap().id;
+    send_raw(&ana, &bob, &id, 2, GroupKind::List, &last_list(&ana, &id)).await;
+    check(&bob).await;
+    age(&bob, &id, DAY);
+    sync(&bob).await;
+    assert_eq!(bob.group_store.list().unwrap().len(), 1);
+    age(&bob, &id, DAY);
+    sync(&bob).await;
+    assert_eq!(bob.group_store.list().unwrap(), []);
+}
+
+/// Removed, added and removed again, with the list in the middle last.
+#[tokio::test(start_paused = true)]
+async fn a_late_invite_does_not_undo_a_later_removal() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    let last = last_list(&ana, &id);
+    let middle = edited(&current_list(&ana, &id), |m| m.since = 3);
+    send_raw(&ana, &bob, &id, 2, GroupKind::List, &last).await;
+    check(&bob).await;
+    send_raw(&ana, &bob, &id, 4, GroupKind::List, &last).await;
+    check(&bob).await;
+    send_raw(&ana, &bob, &id, 3, GroupKind::List, &middle).await;
+    check(&bob).await;
+    let group = only_group(&bob);
+    assert_eq!((group.state, group.version), (GroupState::Closed, 4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_that_contradicts_itself_is_refused() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    let list = current_list(&ana, &id);
+    for since in [0, 3] {
+        let wrong = edited(&list, |m| m.since = since);
+        send_raw(&ana, &bob, &id, 2, GroupKind::List, &wrong).await;
+    }
+    check(&bob).await;
+    assert_eq!(only_group(&bob).version, 1);
+
+    // The same version with another content does not open a group we left.
+    bob.leave_group(&id).unwrap();
+    bob.group_store.update(&id, |g| g.version = 5).unwrap();
+    let same = edited(&list, |m| m.since = 5);
+    send_raw(&ana, &bob, &id, 5, GroupKind::List, &same).await;
+    check(&bob).await;
+    assert_eq!(only_group(&bob).state, GroupState::Left);
+}
+
+/// The answer to a removal, still waiting, must not accept a new invite.
+#[tokio::test(start_paused = true)]
+async fn an_old_answer_does_not_accept_a_new_invite() {
+    let server = Arc::new(Server::default());
+    let ana = person("ana", &server).await;
+    let bob = person("bob", &server).await;
+    pin(&ana, &bob).await;
+    let id = ana.create_group("Club", &["bob"]).unwrap().id;
+    sync(&ana).await;
+    check(&bob).await;
+    bob.join_group(&id).unwrap();
+    settle(&[&bob, &ana]).await;
+    ana.remove_group_member(&id, "bob@mesh.local").unwrap();
+    sync(&ana).await;
+    check(&bob).await;
+    assert!(bob.group_store.get(&id).unwrap().unwrap().ack_due);
+    ana.add_group_members(&id, &["bob"]).unwrap();
+    sync(&ana).await;
+    check(&bob).await;
+    assert_eq!(only_group(&bob).state, GroupState::Invited);
+    bob.ignore_group(&id).unwrap();
+    settle(&[&bob, &ana]).await;
+    assert_eq!(only_group(&ana).members[1].joined, Some(false));
+}
+
+/// A list that waited for its turn is not sent to somebody who was removed
+/// in the meantime.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_list_is_dropped_when_the_group_changes() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, kim, id) = friends(&server).await;
+    ana.rename_group(&id, "Lunch").unwrap();
+    let errands = ana.group_errands(unix_now()).unwrap();
+    assert_eq!(errands.len(), 2);
+    ana.remove_group_member(&id, "bob@mesh.local").unwrap();
+    let sent = server.log.lock().len();
+    for errand in errands {
+        assert_eq!(ana.run_errand(errand, &[]).await.unwrap(), None);
+    }
+    assert_eq!(server.log.lock().len(), sent);
+    settle(&[&ana, &bob, &kim]).await;
+    let group = only_group(&bob);
+    assert_eq!(group.state, GroupState::Closed);
+    assert_eq!(group.name, "Dinner 🎉", "bob does not learn the new name");
+    assert_eq!(only_group(&kim).name, "Lunch");
+}
+
+/// Bob leaves, is removed, added and removed again, and only then his first
+/// goodbye arrives.
+#[tokio::test(start_paused = true)]
+async fn an_old_goodbye_does_not_cancel_a_removal() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    ana.remove_group_member(&id, "bob@mesh.local").unwrap();
+    ana.add_group_members(&id, &["bob"]).unwrap();
+    settle(&[&ana, &bob]).await;
+    assert_eq!(only_group(&bob).state, GroupState::Joined);
+    ana.remove_group_member(&id, "bob@mesh.local").unwrap();
+    send_raw(&bob, &ana, &id, 1, GroupKind::Leave, &[]).await;
+    check(&ana).await;
+    settle(&[&ana, &bob]).await;
+    assert_eq!(only_group(&bob).state, GroupState::Closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_that_could_not_be_sent_is_kept() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    ana.remove_group_member(&id, "bob@mesh.local").unwrap();
+    *server.refuse.lock() = Some(format!("mb-{}", hash12(&bob.user_id())));
+    for _ in 0..10 {
+        assert_eq!(ana.sync_groups(&[]).await.unwrap().len(), 1);
+        age(&ana, &id, DAY);
+    }
+    *server.refuse.lock() = None;
+    sync(&ana).await;
+    check(&bob).await;
+    assert_eq!(only_group(&bob).state, GroupState::Closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_repeat_is_tried_again_after_five_minutes() {
+    let server = Arc::new(Server::default());
+    let ana = person("ana", &server).await;
+    let bob = person("bob", &server).await;
+    pin(&ana, &bob).await;
+    let id = ana.create_group("Club", &["bob"]).unwrap().id;
+    sync(&ana).await;
+    age(&ana, &id, DAY);
+    *server.refuse.lock() = Some("mb-".to_string());
+    assert_eq!(ana.sync_groups(&[]).await.unwrap().len(), 1);
+    *server.refuse.lock() = None;
+    age(&ana, &id, RETRY_SECONDS);
+    let sent = server.log.lock().len();
+    sync(&ana).await;
+    assert!(server.log.lock().len() > sent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_with_an_old_version_gets_the_list() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    ana.rename_group(&id, "Lunch").unwrap();
+    sync(&ana).await;
+    let due = || {
+        let group = ana.group_store.get(&id).unwrap().unwrap();
+        find(&group, &bob.my_spk()).unwrap().notice_due
+    };
+    send_raw(&bob, &ana, &id, 1, GroupKind::Ack, &[]).await;
+    check(&ana).await;
+    assert!(!due(), "the list and the answer crossed");
+    age(&ana, &id, 8 * DAY);
+    send_raw(&bob, &ana, &id, 1, GroupKind::Ack, &[]).await;
+    check(&ana).await;
+    assert!(due());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_old_list_does_not_cancel_a_question() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, kim, id) = friends(&server).await;
+    send_raw(&kim, &bob, &id, 2, GroupKind::Leave, &[]).await;
+    check(&bob).await;
+    let list = current_list(&ana, &id);
+    send_raw(&ana, &bob, &id, 1, GroupKind::List, &list).await;
+    check(&bob).await;
+    assert!(bob.group_store.get(&id).unwrap().unwrap().ask_due);
+}
+
+#[tokio::test(start_paused = true)]
+async fn invites_from_strangers_are_limited_and_those_of_contacts_are_not() {
+    let server = Arc::new(Server::default());
+    let eve = person("eve", &server).await;
+    let ana = person("ana", &server).await;
+    let bob = person("bob", &server).await;
+    pin(&eve, &bob).await;
+    pin(&ana, &bob).await;
+    pin(&bob, &ana).await;
+    let id = eve.create_group("Spam", &["bob"]).unwrap().id;
+    let mut filler = eve.group_store.get(&id).unwrap().unwrap();
+    filler.state = GroupState::Invited;
+    for n in 1..MAX_OPEN_INVITES {
+        filler.group_id = [u8::try_from(n).unwrap(); 16];
+        bob.group_store.insert(&filler).unwrap();
+    }
+    sync(&eve).await;
+    check(&bob).await;
+    assert_eq!(bob.groups().unwrap().len(), MAX_OPEN_INVITES);
+    let extra = eve.create_group("More", &["bob"]).unwrap().id;
+    sync(&eve).await;
+    send_raw(
+        &eve,
+        &bob,
+        &[9; 16],
+        2,
+        GroupKind::List,
+        &last_list(&eve, &extra),
+    )
+    .await;
+    check(&bob).await;
+    assert_eq!(bob.group_store.list().unwrap().len(), MAX_OPEN_INVITES);
+    ana.create_group("Friends", &["bob"]).unwrap();
+    sync(&ana).await;
+    check(&bob).await;
+    assert_eq!(bob.groups().unwrap().len(), MAX_OPEN_INVITES + 1);
+}
+
+/// A header grows with the version number, so the longest one has to fit.
+#[tokio::test(start_paused = true)]
+async fn an_address_that_is_too_long_is_refused_at_the_start() {
+    let server = Arc::new(Server::default());
+    let zone = format!("{}.{}.example", "b".repeat(60), "c".repeat(30));
+    let ana = person_at(&"a".repeat(64), &zone, &server).await;
+    let bob = person("bob", &server).await;
+    pin(&ana, &bob).await;
+    let refused = ana.create_group("Club", &["bob"]).unwrap_err();
+    assert!(refused.to_string().contains("too long"), "{refused}");
 }

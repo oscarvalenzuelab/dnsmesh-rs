@@ -14,7 +14,7 @@ use dnsmesh_core::crypto::derive_user_id;
 use dnsmesh_core::envelope::{self, canonicalize_address};
 use dnsmesh_core::group::{
     clean_group_name, group_id, GroupKind, GroupTag, ListedMember, MemberList, MAX_GROUP_MEMBERS,
-    MAX_GROUP_NAME_CHARS,
+    MAX_GROUP_NAME_CHARS, MAX_GROUP_VERSION,
 };
 use dnsmesh_core::identity::parse_address;
 use dnsmesh_storage::{GroupState, StoredGroup, StoredMember};
@@ -38,6 +38,14 @@ const REPEAT_FOR_SECONDS: u64 = 7 * DAY;
 /// Shortest time between two requests for a newer list, and between two
 /// reminders that we left.
 const REMIND_SECONDS: u64 = 60 * 60;
+
+/// How long a group we only know the end of is remembered. Nothing sent
+/// before that end is still on a server after a day.
+const REMEMBER_END_SECONDS: u64 = 2 * DAY;
+
+/// Most open invites from people we do not know. More are dropped, and come
+/// again because the sender gets no answer.
+const MAX_OPEN_INVITES: usize = 50;
 
 /// How many people to send to at once.
 const SEND_CONCURRENCY: usize = 4;
@@ -206,12 +214,19 @@ impl DmpClient {
             .ok_or_else(|| refused("this identity's address cannot be used in a group"))
     }
 
+    /// Refuse an address that is too long for some group message, now
+    /// instead of on every send.
+    fn check_my_address(&self) -> Result<(), ClientError> {
+        self.wrap_for_group(&[0; 16], MAX_GROUP_VERSION, GroupKind::Leave, &[])
+            .map(|_| ())
+    }
+
     /// Every group, oldest first, except invites that were turned down.
     pub fn groups(&self) -> Result<Vec<Group>, ClientError> {
         self.group_store
             .list()?
             .into_iter()
-            .filter(|g| g.state != GroupState::Ignored)
+            .filter(|g| g.state != GroupState::Ignored && !g.members.is_empty())
             .map(|g| self.view(g))
             .collect()
     }
@@ -346,8 +361,7 @@ impl DmpClient {
             members,
         };
         check_members(&group)?;
-        // An address that is too long shows here instead of on every send.
-        self.wrap_for_group(&group.group_id, 1, GroupKind::List, &[])?;
+        self.check_my_address()?;
         if !self.group_store.insert(&group)? {
             return Err(refused("the group could not be made, try again"));
         }
@@ -448,6 +462,7 @@ impl DmpClient {
 
     /// Accept an invite.
     pub fn join_group(&self, id: &[u8; 16]) -> Result<Group, ClientError> {
+        self.check_my_address()?;
         self.group_store
             .update(id, |group| match group.state {
                 GroupState::Joined => Ok(()),
@@ -542,7 +557,7 @@ impl DmpClient {
     }
 
     /// Act on a group message. Local only, so it can safely run before the
-    /// message is marked as seen: running twice changes nothing more.
+    /// message is marked as seen. Opening one twice does no harm.
     pub(crate) fn open_group_message(&self, mail: &Arrived<'_>) -> Result<Outcome, ClientError> {
         if mail.sender_spk == self.my_spk() {
             return Ok(Outcome::Done);
@@ -574,8 +589,17 @@ impl DmpClient {
         if group_id(&mail.sender_spk, &list.nonce) != mail.tag.group_id {
             return Ok(Outcome::Done);
         }
-        let Some(stored) = self.group_store.get(&mail.tag.group_id)? else {
-            return self.open_first_list(mail, list);
+        let version = mail.tag.version;
+        if list
+            .members
+            .iter()
+            .any(|m| m.since == 0 || m.since > version)
+        {
+            return Ok(Outcome::Done);
+        }
+        let stored = match self.group_store.get(&mail.tag.group_id)? {
+            Some(stored) if !stored.members.is_empty() => stored,
+            unknown => return self.open_first_list(mail, list, unknown),
         };
         if mail.blocked && stored.state != GroupState::Joined {
             return Ok(Outcome::Done);
@@ -585,10 +609,12 @@ impl DmpClient {
         let now = unix_now();
         let owner_address = find(&stored, &stored.owner_spk).map(|m| m.address.clone());
         let owner_is_contact = self.is_contact(owner_address.as_deref(), &stored.owner_spk)?;
-        let version = mail.tag.version;
         self.group_store.update(&mail.tag.group_id, |group| {
+            if version < group.version {
+                return;
+            }
             if list.members.is_empty() {
-                open_last_list(group, list.name, version, now);
+                open_last_list(group, version, now);
                 return;
             }
             let Some(mine) = list.members.iter().find(|m| m.ed25519_spk == me) else {
@@ -599,14 +625,22 @@ impl DmpClient {
                 .iter()
                 .find(|m| m.ed25519_spk == group.owner_spk)
                 .is_some_and(|m| Some(&m.address) == owner_address.as_ref());
-            if mine.x25519_pk != my_x25519 || !same_owner || version < group.version {
+            if mine.x25519_pk != my_x25519 || !same_owner {
+                return;
+            }
+            if version == group.version {
+                match group.state {
+                    // They did not get our last answer.
+                    GroupState::Joined => group.ack_due = true,
+                    GroupState::Left => remind_that_we_left(group, &mail.sender_spk, now),
+                    GroupState::Invited | GroupState::Ignored | GroupState::Closed => {}
+                }
                 return;
             }
             let added_again = find(group, &me).is_none_or(|m| mine.since > m.since);
             match group.state {
                 GroupState::Invited => {}
                 GroupState::Joined => {
-                    // Also for a version we have: our last answer got lost.
                     group.ack_due = true;
                     group.ask_due = false;
                 }
@@ -622,27 +656,53 @@ impl DmpClient {
                     group.ack_due = true;
                 }
                 // We walked away or do not know them, so it is our choice.
+                // An answer about the last time must not count as a yes.
                 GroupState::Left | GroupState::Ignored | GroupState::Closed => {
                     group.state = GroupState::Invited;
+                    group.ack_due = false;
                 }
             }
-            if version > group.version {
-                group.version = version;
-                group.name.clone_from(&list.name);
-                group.changed_at = now;
-                group.members = rows_from(list, &group.members, now);
-            }
+            group.version = version;
+            group.name.clone_from(&list.name);
+            group.changed_at = now;
+            group.members = rows_from(list, &group.members, now);
         })?;
         Ok(Outcome::Done)
     }
 
-    /// The first we hear of a group.
+    /// The first we hear of a group, or the first after hearing only that it
+    /// is over (`ended`).
     fn open_first_list(
         &self,
         mail: &Arrived<'_>,
         list: MemberList,
+        ended: Option<StoredGroup>,
     ) -> Result<Outcome, ClientError> {
         let me = self.my_spk();
+        if ended.is_some_and(|g| mail.tag.version <= g.version) {
+            return Ok(Outcome::Done);
+        }
+        let now = unix_now();
+        if list.members.is_empty() {
+            // Mail can arrive in any order. Remember the end, so that the
+            // invite it belongs to does not count when it turns up.
+            if !mail.blocked && self.has_room_for_invites()? {
+                self.store_first(&StoredGroup {
+                    group_id: mail.tag.group_id,
+                    nonce: list.nonce,
+                    name: String::new(),
+                    owner_spk: mail.sender_spk,
+                    version: mail.tag.version,
+                    state: GroupState::Closed,
+                    changed_at: now,
+                    ack_due: false,
+                    ask_due: false,
+                    last_ask_at: 0,
+                    members: Vec::new(),
+                })?;
+            }
+            return Ok(Outcome::Done);
+        }
         let invited = list
             .members
             .iter()
@@ -664,8 +724,10 @@ impl DmpClient {
                 // Their address could not be looked up, maybe only just now.
                 None => return Ok(Outcome::Later),
             }
+            if !self.has_room_for_invites()? {
+                return Ok(Outcome::Done);
+            }
         }
-        let now = unix_now();
         let group = StoredGroup {
             group_id: mail.tag.group_id,
             nonce: list.nonce,
@@ -683,12 +745,30 @@ impl DmpClient {
             last_ask_at: 0,
             members: rows_from(list, &[], now),
         };
-        // Another check stored it first: let the next one compare versions.
-        Ok(if self.group_store.insert(&group)? {
-            Outcome::Done
-        } else {
-            Outcome::Later
-        })
+        self.store_first(&group)?;
+        Ok(Outcome::Done)
+    }
+
+    /// Store a group, or replace what we have if that is older and only
+    /// says the group is over.
+    fn store_first(&self, group: &StoredGroup) -> Result<(), ClientError> {
+        if !self.group_store.insert(group)? {
+            self.group_store.update(&group.group_id, |known| {
+                if known.members.is_empty() && known.version < group.version {
+                    known.clone_from(group);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Strangers can send any number of invites.
+    fn has_room_for_invites(&self) -> Result<bool, ClientError> {
+        let groups = self.group_store.list()?;
+        let open = groups
+            .iter()
+            .filter(|g| g.state == GroupState::Invited || g.members.is_empty());
+        Ok(open.count() < MAX_OPEN_INVITES)
     }
 
     fn is_contact(&self, address: Option<&str>, spk: &[u8; 32]) -> Result<bool, ClientError> {
@@ -703,7 +783,11 @@ impl DmpClient {
     /// Whether a group message needs its sender's address looked up. Members
     /// are known by key, so only the first list does.
     pub(crate) fn needs_sender_label(&self, tag: &GroupTag) -> bool {
-        tag.kind == GroupKind::List && !matches!(self.group_store.get(&tag.group_id), Ok(Some(_)))
+        tag.kind == GroupKind::List
+            && !matches!(
+                self.group_store.get(&tag.group_id),
+                Ok(Some(g)) if !g.members.is_empty()
+            )
     }
 
     /// Send everything groups still have to say: new lists, answers,
@@ -713,8 +797,8 @@ impl DmpClient {
     /// `claim_via` are the zones that also tell a person who never answered
     /// that there is mail, as in [`crate::SendOptions`].
     ///
-    /// Returns who could not be reached. They are tried again by a call at
-    /// least five minutes later.
+    /// Returns who could not be reached. The next call that comes at least
+    /// five minutes later tries them again.
     pub async fn sync_groups(&self, claim_via: &[&str]) -> Result<Vec<GroupFailure>, ClientError> {
         // Two calls at once would send everything twice.
         let _turn = self.group_sync.lock().await;
@@ -731,8 +815,15 @@ impl DmpClient {
         let me = self.my_spk();
         let mut errands = Vec::new();
         for mut group in self.group_store.list()? {
-            let gave_up =
-                |m: &StoredMember| m.removed && now.abs_diff(m.added_at) >= REPEAT_FOR_SECONDS;
+            if group.members.is_empty() {
+                if now.abs_diff(group.changed_at) >= REMEMBER_END_SECONDS {
+                    self.group_store.delete(&group.group_id)?;
+                }
+                continue;
+            }
+            let gave_up = |m: &StoredMember| {
+                m.removed && !m.notice_due && now.abs_diff(m.added_at) >= REPEAT_FOR_SECONDS
+            };
             if group.members.iter().any(gave_up) {
                 self.group_store.update(&group.group_id, |g| {
                     g.members.retain(|m| !gave_up(m));
@@ -790,6 +881,16 @@ impl DmpClient {
         errand: Errand,
         claim_via: &[&str],
     ) -> Result<Option<GroupFailure>, ClientError> {
+        // The group may have changed while this one waited. Then it is no
+        // longer true, and might tell somebody who was removed too much.
+        // Whoever has to hear the new state is marked, for the next sync.
+        let still_true = self
+            .group_store
+            .get(&errand.group_id)?
+            .is_some_and(|g| g.version == errand.version && g.state == errand.state);
+        if !still_true {
+            return Ok(None);
+        }
         let zones = if errand.claim { claim_via } else { &[] };
         let sent = match self.wrap_for_group(
             &errand.group_id,
@@ -867,6 +968,8 @@ impl Errand {
         };
         if !sent {
             member.last_try_at = now;
+            // A repeat that failed is owed like any other list.
+            member.notice_due |= self.kind == GroupKind::List;
             return;
         }
         match self.kind {
@@ -893,6 +996,7 @@ fn list_for(group: &StoredGroup, member: &StoredMember) -> Result<Vec<u8>, Clien
     let mut list = list_of(group);
     if member.removed || group.state == GroupState::Closed {
         list.members.clear();
+        list.name.clear();
     }
     list.to_bytes()
         .ok_or_else(|| refused("the member list is not valid"))
@@ -919,7 +1023,7 @@ fn answers_due(group: &StoredGroup, member: &StoredMember, now: u64) -> Vec<Grou
     }
     let to_owner = member.ed25519_spk == group.owner_spk;
     let mut kinds = Vec::new();
-    if to_owner && group.ack_due {
+    if to_owner && group.ack_due && group.state != GroupState::Invited {
         kinds.push(GroupKind::Ack);
     }
     if to_owner && group.ask_due && group.state == GroupState::Joined {
@@ -947,18 +1051,16 @@ fn open_as_owner(group: &mut StoredGroup, mail: &Arrived<'_>, me: &[u8; 32], now
             member.acked_version = member.acked_version.max(mail.tag.version.min(current));
             if gone {
                 group.members.retain(|m| m.ed25519_spk != mail.sender_spk);
+            } else if mail.tag.version < current && waited(member.last_try_at, REMIND_SECONDS, now)
+            {
+                // They missed the last change. Within the hour it may just
+                // have crossed this answer.
+                member.notice_due = true;
             }
         }
-        // A person we are removing needs no more word from us once they left
-        // by themselves. Their goodbye may be older than the removal.
-        GroupKind::Leave if gone => {
-            group.members.retain(|m| m.ed25519_spk != mail.sender_spk);
-        }
-        GroupKind::Leave if closed => {
-            member.acked_version = current;
-            member.notice_due = false;
-        }
-        GroupKind::Leave if !outdated => {
+        // Once we removed them or closed the group, they get our last list
+        // all the same. Their goodbye may be about an earlier stay.
+        GroupKind::Leave if !outdated && !gone && !closed => {
             group.members.retain(|m| m.ed25519_spk != mail.sender_spk);
             announce(group, me, now);
         }
@@ -984,32 +1086,23 @@ fn open_as_member(group: &mut StoredGroup, mail: &Arrived<'_>, now: u64) {
     }
 }
 
-/// An empty list: we were removed, or the group was closed.
-fn open_last_list(group: &mut StoredGroup, name: String, version: u64, now: u64) {
-    if version < group.version {
-        return;
-    }
+/// An empty list, at least as new as what we have: we were removed, or the
+/// group was closed.
+fn open_last_list(group: &mut StoredGroup, version: u64, now: u64) {
+    let newer = version > group.version;
     match group.state {
-        GroupState::Invited if version > group.version => {
-            group.state = GroupState::Ignored;
-            group.version = version;
-        }
-        GroupState::Joined if version > group.version => {
+        GroupState::Invited if newer => group.state = GroupState::Ignored,
+        GroupState::Joined if newer => {
             group.state = GroupState::Closed;
-            group.version = version;
-            group.name = name;
             group.changed_at = now;
             group.ask_due = false;
             group.ack_due = true;
         }
-        // Our answer got lost.
-        GroupState::Closed => group.ack_due = true,
-        GroupState::Left => {
-            group.version = version;
-            group.ack_due = true;
-        }
+        // Also if we said so before: that answer got lost.
+        GroupState::Closed | GroupState::Left => group.ack_due = true,
         GroupState::Invited | GroupState::Joined | GroupState::Ignored => {}
     }
+    group.version = version;
 }
 
 /// They still send us lists, so our goodbye did not arrive.
