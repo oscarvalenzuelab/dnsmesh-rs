@@ -12,3 +12,54 @@
 refinery::embed_migrations!("src/migrations");
 
 pub use migrations::runner;
+
+#[cfg(test)]
+mod tests {
+    use refinery::Target;
+    use rusqlite::Connection;
+
+    /// Upgrading an existing database must not lose or alter a contact.
+    #[test]
+    fn v5_keeps_every_existing_contact() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::runner()
+            .set_target(Target::Version(4))
+            .run(&mut conn)
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO contacts \
+             (username, x25519_pk, ed25519_spk, first_seen_ts, require_signing_key, domain) \
+             VALUES ('ana', x'01', x'02', 111, 1, 'a.zone'), ('bob', x'03', x'04', 222, 0, '');",
+        )
+        .unwrap();
+
+        super::runner().run(&mut conn).unwrap();
+
+        let rows: Vec<String> = conn
+            .prepare(
+                "SELECT username || '|' || domain || '|' || hex(x25519_pk) || '|' || \
+                 hex(ed25519_spk) || '|' || first_seen_ts || '|' || require_signing_key \
+                 FROM contacts ORDER BY username",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, ["ana|a.zone|01|02|111|1", "bob||03|04|222|0"]);
+        // The same username in another zone is now a second row.
+        conn.execute_batch(
+            "INSERT INTO contacts (username, x25519_pk, ed25519_spk, first_seen_ts, domain) \
+             VALUES ('ana', x'05', x'06', 333, 'b.zone');",
+        )
+        .unwrap();
+        let anas: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM contacts WHERE username = 'ana'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(anas, 2);
+    }
+}

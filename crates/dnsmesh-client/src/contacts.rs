@@ -40,10 +40,7 @@ impl Contact {
         }
     }
 
-    /// Promote a stored contact into the public type. The domain is read
-    /// from the storage row; an empty string (V1/V2 legacy rows) is
-    /// surfaced verbatim so the receive path can apply its own
-    /// "treat empty as own zone" fallback at one place.
+    /// Promote a stored contact into the public type.
     fn from_stored(stored: StoredContact) -> Self {
         Self {
             username: stored.username,
@@ -54,7 +51,72 @@ impl Contact {
     }
 }
 
+/// Canonical spelling of a zone: lowercase, no surrounding space, no
+/// trailing dot. DNS names compare case-insensitively.
+fn canonical_zone(zone: &str) -> String {
+    zone.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 impl DmpClient {
+    /// Canonical spelling of `domain`, or of our own zone when it is empty.
+    fn zone_or_own(&self, domain: &str) -> String {
+        let zone = canonical_zone(domain);
+        if zone.is_empty() {
+            canonical_zone(&self.domain)
+        } else {
+            zone
+        }
+    }
+
+    /// Give every stored contact a full, canonically spelled zone.
+    ///
+    /// Rows written by older versions may hold no zone, meaning the zone this
+    /// identity lived in, or any spelling the user typed. Run once when the
+    /// store is opened, so that such a row is tied to the zone it meant and
+    /// does not follow the identity if it later moves to another node.
+    pub(crate) fn canonicalize_stored_contacts(&self) -> Result<(), ClientError> {
+        for row in self.contacts.list_contacts()? {
+            let zone = self.zone_or_own(&row.domain);
+            if zone != row.domain
+                && !self
+                    .contacts
+                    .set_contact_domain(&row.username, &row.domain, &zone)?
+            {
+                // The canonical address is already pinned, and it wins.
+                self.contacts.remove_contact(&row.username, &row.domain)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Find the pinned contact a caller means by `recipient`.
+    ///
+    /// `user@host` names exactly one contact. A bare `user` works while only
+    /// one zone has that username, and is refused when several do.
+    pub(crate) fn resolve_contact(&self, recipient: &str) -> Result<Contact, ClientError> {
+        let stored = if let Some((username, host)) = parse_address(recipient) {
+            self.contacts
+                .get_contact(&username, &canonical_zone(&host))?
+        } else {
+            let mut named = self.contacts.find_contacts(recipient)?;
+            if named.len() > 1 {
+                return Err(ClientError::AmbiguousContact {
+                    username: recipient.to_string(),
+                    addresses: named
+                        .iter()
+                        .map(|c| format!("{}@{}", c.username, c.domain))
+                        .collect(),
+                });
+            }
+            named.pop()
+        };
+        stored
+            .map(Contact::from_stored)
+            .ok_or_else(|| ClientError::ContactNotFound {
+                username: recipient.to_string(),
+            })
+    }
+
     /// Fetch and verify another user's [`IdentityRecord`].
     ///
     /// `address` must be in the form `user@host`; the DNS query is sent to
@@ -163,28 +225,41 @@ impl DmpClient {
 
     /// Pin `contact` to the local contact store.
     ///
-    /// Returns `true` if this is the first time we've pinned this username,
+    /// Returns `true` if this is the first time we've pinned this address,
     /// `false` if the existing entry was overwritten with the supplied keys.
+    /// The same username in another zone is a separate contact.
     ///
     /// The `async` here is API-stable scaffolding for the eventual move to
     /// `spawn_blocking` for the sqlite write.
     // unknown_lints keeps this compiling on toolchains older than the one that
     // introduced unused_async_trait_impl (Rust 1.98).
     #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn add_contact(&self, contact: Contact) -> Result<bool, ClientError> {
-        let existing = self.contacts.get_contact(&contact.username)?;
-        let newly_added = existing.is_none();
+    pub async fn add_contact(&self, mut contact: Contact) -> Result<bool, ClientError> {
+        contact.domain = self.zone_or_own(&contact.domain);
+        let existing = self
+            .contacts
+            .get_contact(&contact.username, &contact.domain)?;
         self.contacts.add_contact(contact.to_new_contact())?;
-        Ok(newly_added)
+        Ok(existing.is_none())
     }
 
-    /// List every pinned contact, sorted alphabetically.
+    /// Remove a pinned contact, given as for [`Self::send_message`].
     ///
-    /// The contact's `domain` comes straight from the V3 storage column.
-    /// Rows added before V3 (or rows added without an explicit zone)
-    /// surface an empty `domain`; the receive path treats that as
-    /// "use the local mesh zone" so legacy same-mesh deployments
-    /// keep working without a re-add.
+    /// Returns `false` if there was no such contact. A bare username shared
+    /// by several contacts is refused rather than removing one of them.
+    // unknown_lints keeps this compiling on toolchains older than the one that
+    // introduced unused_async_trait_impl (Rust 1.98).
+    #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn remove_contact(&self, recipient: &str) -> Result<bool, ClientError> {
+        match self.resolve_contact(recipient) {
+            Ok(c) => Ok(self.contacts.remove_contact(&c.username, &c.domain)?),
+            Err(ClientError::ContactNotFound { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// List every pinned contact, sorted by username, then by zone. Every
+    /// one carries its full, canonically spelled zone.
     ///
     /// The `async` here is API-stable scaffolding for the eventual move to
     /// `spawn_blocking` for the sqlite read.

@@ -158,40 +158,28 @@ impl DmpClient {
 
     /// Send an end-to-end-encrypted message to a pinned contact.
     ///
+    /// `recipient` is the contact's `user@host`. A bare username also works
+    /// while only one pinned contact has it.
+    ///
     /// Returns the 16-byte message ID on success.  Replicates the Python
     /// reference's full flow: prekey pick → AAD-bound encryption → erasure
     /// encode → per-chunk RS+checksum wrap → publish chunks → publish signed
     /// manifest at the recipient's mailbox slot.
     pub async fn send_message(
         &self,
-        recipient_username: &str,
+        recipient: &str,
         plaintext: &[u8],
     ) -> Result<[u8; 16], ClientError> {
-        let stored = self
-            .contacts
-            .get_contact(recipient_username)?
-            .ok_or_else(|| ClientError::ContactNotFound {
-                username: recipient_username.to_string(),
-            })?;
-        // Promote the stored row into the public Contact shape. The V3
-        // `domain` column gives us the recipient's home zone; an empty
-        // string (V1/V2 legacy row) falls back to the local mesh zone
-        // so same-mesh deployments keep working without a re-add. The
-        // recipient's prekey RRset lives at THEIR zone, not ours, so
-        // sending to a foreign-zone contact would silently fail
-        // without this fix.
-        let recipient_domain = if stored.domain.is_empty() {
-            self.domain.clone()
-        } else {
-            stored.domain.clone()
-        };
-        let contact = Contact {
-            username: stored.username,
-            x25519_pk: stored.x25519_pk,
-            ed25519_spk: stored.ed25519_spk,
-            domain: recipient_domain,
-        };
+        let contact = self.resolve_contact(recipient)?;
+        self.send_to_contact(&contact, plaintext).await
+    }
 
+    /// [`Self::send_message`] for a contact the caller already resolved.
+    pub(crate) async fn send_to_contact(
+        &self,
+        contact: &Contact,
+        plaintext: &[u8],
+    ) -> Result<[u8; 16], ClientError> {
         let recipient_id = derive_user_id(&contact.x25519_pk);
         let mut msg_id = [0u8; 16];
         OsRng.fill_bytes(&mut msg_id);
@@ -199,12 +187,12 @@ impl DmpClient {
         let ttl_u32 = u32::try_from(DEFAULT_TTL_SECONDS).unwrap_or(u32::MAX);
 
         // Pick a prekey if the recipient has a live pool published.
-        let (prekey_id, recipient_pubkey) = match self.pick_recipient_prekey(&contact).await {
+        let (prekey_id, recipient_pubkey) = match self.pick_recipient_prekey(contact).await {
             Some((pid, pk)) => (pid, pk),
             None => (NO_PREKEY, contact.x25519_pk),
         };
 
-        let plaintext_owned = self.maybe_wrap_envelope(&contact, plaintext).await;
+        let plaintext_owned = self.maybe_wrap_envelope(contact, plaintext).await;
 
         // Encrypt with header-bound AAD. The AAD is a `DMPHeader` block with
         // `total_chunks=0` so it stays stable regardless of the post-

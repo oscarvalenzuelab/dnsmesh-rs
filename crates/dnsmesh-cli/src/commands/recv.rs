@@ -115,12 +115,6 @@ async fn build_spk_address_map(client: &DmpClient) -> Result<HashMap<[u8; 32], S
         .context("loading pinned contacts for sender-address resolution")?;
     let mut out = HashMap::with_capacity(contacts.len());
     for c in contacts {
-        // Domain is empty for V1/V2 legacy rows; that case can't be
-        // turned into a routable address, so skip — falls through to
-        // the synthetic placeholder for that sender.
-        if c.domain.is_empty() {
-            continue;
-        }
         out.insert(c.ed25519_spk, format!("{}@{}", c.username, c.domain));
     }
     Ok(out)

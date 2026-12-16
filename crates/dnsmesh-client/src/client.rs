@@ -165,7 +165,7 @@ impl DmpClient {
         };
         drop(storage_key);
 
-        Ok(Self {
+        let client = Self {
             username: config.username,
             domain: config.domain,
             crypto,
@@ -177,7 +177,9 @@ impl DmpClient {
             replay_cache,
             intro_queue,
             rotation_chain_enabled: config.rotation_chain_enabled,
-        })
+        };
+        client.canonicalize_stored_contacts()?;
+        Ok(client)
     }
 
     /// DMP username this client publishes under.

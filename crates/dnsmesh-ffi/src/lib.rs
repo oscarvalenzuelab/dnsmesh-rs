@@ -278,6 +278,9 @@ impl From<dnsmesh_client::ClientError> for FfiError {
         use dnsmesh_client::ClientError as CE;
         match err {
             CE::InvalidConfig(msg) => Self::InvalidConfig { message: msg },
+            e @ CE::AmbiguousContact { .. } => Self::InvalidConfig {
+                message: e.to_string(),
+            },
             CE::InvalidAddress { address } => Self::InvalidConfig {
                 message: format!("invalid address {address:?}: must be in the form user@host"),
             },

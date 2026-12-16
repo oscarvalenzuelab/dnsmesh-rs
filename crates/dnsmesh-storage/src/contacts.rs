@@ -26,7 +26,7 @@ use crate::error::StorageError;
 /// A persisted contact entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contact {
-    /// Display name / DMP username (PRIMARY KEY).
+    /// DMP username. Only unique together with [`Self::domain`].
     pub username: String,
     /// 32-byte X25519 public key — used for ECDH when sending.
     pub x25519_pk: [u8; X25519_KEY_LEN],
@@ -93,10 +93,12 @@ impl ContactStore {
 
     /// Insert or replace a contact.
     ///
-    /// Username collisions overwrite the existing entry. This matches
-    /// the `dnsmesh contact add --replace`-style flow we want from the
-    /// CLI: re-running an add with a rotated key updates the cached
-    /// public material rather than erroring out. `first_seen_ts` is
+    /// Adding the same `(username, domain)` again overwrites the existing
+    /// entry. This matches the `dnsmesh contact add --replace`-style flow
+    /// we want from the CLI: re-running an add with a rotated key updates
+    /// the cached public material rather than erroring out. The same
+    /// username in another zone is a different person and gets its own row.
+    /// `first_seen_ts` is
     /// preserved across an upsert so the audit-trail timestamp doesn't
     /// reset on every key rotation.
     pub fn add_contact(&self, new: NewContact<'_>) -> Result<(), StorageError> {
@@ -106,11 +108,10 @@ impl ContactStore {
             "INSERT INTO contacts \
              (username, x25519_pk, ed25519_spk, first_seen_ts, require_signing_key, domain) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(username) DO UPDATE SET \
+             ON CONFLICT(username, domain) DO UPDATE SET \
                  x25519_pk           = excluded.x25519_pk, \
                  ed25519_spk         = excluded.ed25519_spk, \
-                 require_signing_key = excluded.require_signing_key, \
-                 domain              = excluded.domain",
+                 require_signing_key = excluded.require_signing_key",
             params![
                 new.username,
                 &new.x25519_pk[..],
@@ -123,14 +124,18 @@ impl ContactStore {
         Ok(())
     }
 
-    /// Look up a contact by username.
-    pub fn get_contact(&self, username: &str) -> Result<Option<Contact>, StorageError> {
+    /// Look up a contact by its exact stored `(username, domain)`.
+    pub fn get_contact(
+        &self,
+        username: &str,
+        domain: &str,
+    ) -> Result<Option<Contact>, StorageError> {
         let conn = self.conn.lock();
         let row = conn
             .query_row(
                 "SELECT username, x25519_pk, ed25519_spk, first_seen_ts, require_signing_key, domain \
-                 FROM contacts WHERE username = ?1",
-                params![username],
+                 FROM contacts WHERE username = ?1 AND domain = ?2",
+                params![username, domain],
                 row_to_contact,
             )
             .optional()?;
@@ -141,22 +146,58 @@ impl ContactStore {
         }
     }
 
-    /// Delete a contact by username. Returns `true` if a row was removed.
-    pub fn remove_contact(&self, username: &str) -> Result<bool, StorageError> {
+    /// Every contact stored with this username, sorted by zone.
+    pub fn find_contacts(&self, username: &str) -> Result<Vec<Contact>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT username, x25519_pk, ed25519_spk, first_seen_ts, require_signing_key, domain \
+             FROM contacts WHERE username = ?1 ORDER BY domain ASC",
+        )?;
+        let rows = stmt.query_map(params![username], row_to_contact)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        Ok(out)
+    }
+
+    /// Rewrite the stored zone of one contact, keeping everything else.
+    ///
+    /// Lets a caller bring a legacy row (empty or oddly spelled zone) to its
+    /// canonical form instead of leaving two rows for one person. Returns
+    /// `false`, changing nothing, if there is no such row or the new address
+    /// is already taken.
+    pub fn set_contact_domain(
+        &self,
+        username: &str,
+        old_domain: &str,
+        new_domain: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock();
+        let changed = conn.execute(
+            "UPDATE OR IGNORE contacts SET domain = ?3 WHERE username = ?1 AND domain = ?2",
+            params![username, old_domain, new_domain],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Delete the contact stored under exactly `(username, domain)`.
+    /// Returns `true` if a row was removed.
+    pub fn remove_contact(&self, username: &str, domain: &str) -> Result<bool, StorageError> {
         let conn = self.conn.lock();
         let removed = conn.execute(
-            "DELETE FROM contacts WHERE username = ?1",
-            params![username],
+            "DELETE FROM contacts WHERE username = ?1 AND domain = ?2",
+            params![username, domain],
         )?;
         Ok(removed > 0)
     }
 
-    /// Every contact, sorted alphabetically by username.
+    /// Every contact, sorted alphabetically by username, then by zone.
     pub fn list_contacts(&self) -> Result<Vec<Contact>, StorageError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT username, x25519_pk, ed25519_spk, first_seen_ts, require_signing_key, domain \
-             FROM contacts ORDER BY username ASC",
+             FROM contacts ORDER BY username ASC, domain ASC",
         )?;
         let rows = stmt.query_map([], row_to_contact)?;
         let mut out = Vec::new();
@@ -256,7 +297,10 @@ mod tests {
             domain: "mesh.local",
         })
         .unwrap();
-        let got = s.get_contact("alice").unwrap().expect("contact present");
+        let got = s
+            .get_contact("alice", "mesh.local")
+            .unwrap()
+            .expect("contact present");
         assert_eq!(got.username, "alice");
         assert_eq!(got.x25519_pk, pk(1));
         assert_eq!(got.ed25519_spk, spk(2));
@@ -266,30 +310,61 @@ mod tests {
     }
 
     #[test]
-    fn add_contact_upserts_on_username_collision() {
+    fn add_contact_upserts_on_the_same_address() {
         let s = store();
         s.add_contact(NewContact {
             username: "bob",
             x25519_pk: &pk(1),
             ed25519_spk: &spk(2),
             require_signing_key: false,
-            domain: "old.zone",
+            domain: "mesh.local",
         })
         .unwrap();
-        // Re-add with a rotated key + new zone.
+        // Re-add with a rotated key.
         s.add_contact(NewContact {
             username: "bob",
             x25519_pk: &pk(99),
             ed25519_spk: &spk(99),
             require_signing_key: true,
-            domain: "new.zone",
+            domain: "mesh.local",
         })
         .unwrap();
-        let got = s.get_contact("bob").unwrap().unwrap();
+        let got = s.get_contact("bob", "mesh.local").unwrap().unwrap();
         assert_eq!(got.x25519_pk, pk(99));
         assert!(got.require_signing_key);
-        assert_eq!(got.domain, "new.zone");
         assert_eq!(s.len().unwrap(), 1);
+    }
+
+    #[test]
+    fn same_username_in_two_zones_is_two_contacts() {
+        let s = store();
+        for (zone, b) in [("b.zone", 2), ("a.zone", 1)] {
+            s.add_contact(NewContact {
+                username: "ana",
+                x25519_pk: &pk(b),
+                ed25519_spk: &spk(b),
+                require_signing_key: false,
+                domain: zone,
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            s.get_contact("ana", "a.zone").unwrap().unwrap().x25519_pk,
+            pk(1)
+        );
+        assert_eq!(
+            s.get_contact("ana", "b.zone").unwrap().unwrap().x25519_pk,
+            pk(2)
+        );
+        let zones = |rows: Vec<Contact>| rows.into_iter().map(|c| c.domain).collect::<Vec<_>>();
+        assert_eq!(zones(s.find_contacts("ana").unwrap()), ["a.zone", "b.zone"]);
+
+        assert!(s.remove_contact("ana", "a.zone").unwrap());
+        assert_eq!(
+            zones(s.list_contacts().unwrap()),
+            ["b.zone"],
+            "removing one must leave the other",
+        );
     }
 
     #[test]
@@ -303,8 +378,8 @@ mod tests {
             domain: "mesh.local",
         })
         .unwrap();
-        assert!(s.remove_contact("carol").unwrap());
-        assert!(!s.remove_contact("carol").unwrap());
+        assert!(s.remove_contact("carol", "mesh.local").unwrap());
+        assert!(!s.remove_contact("carol", "mesh.local").unwrap());
         assert!(s.is_empty().unwrap());
     }
 
@@ -333,7 +408,7 @@ mod tests {
     #[test]
     fn get_unknown_username_is_none() {
         let s = store();
-        assert!(s.get_contact("nobody").unwrap().is_none());
+        assert!(s.get_contact("nobody", "mesh.local").unwrap().is_none());
     }
 
     #[test]
@@ -359,9 +434,9 @@ mod tests {
         })
         .unwrap();
 
-        let got_remote = s.get_contact("remote").unwrap().unwrap();
+        let got_remote = s.get_contact("remote", "alice.zone").unwrap().unwrap();
         assert_eq!(got_remote.domain, "alice.zone");
-        let got_local = s.get_contact("local").unwrap().unwrap();
+        let got_local = s.get_contact("local", "").unwrap().unwrap();
         assert_eq!(
             got_local.domain, "",
             "empty domain (V1/V2 back-compat) must survive round-trip",
