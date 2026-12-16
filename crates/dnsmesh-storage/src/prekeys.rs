@@ -192,7 +192,7 @@ impl PrekeyStore {
     }
 
     /// Return the private key for `prekey_id`, or `None` if absent or
-    /// more than [`PREKEY_GRACE_SECONDS`] past its expiry.
+    /// [`PREKEY_GRACE_SECONDS`] or more past its expiry.
     ///
     /// The returned bytes are wrapped in `Zeroizing` so the heap buffer
     /// is wiped on drop.
@@ -272,7 +272,7 @@ impl PrekeyStore {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
-    /// Delete every prekey more than [`PREKEY_GRACE_SECONDS`] past its
+    /// Delete every prekey [`PREKEY_GRACE_SECONDS`] or more past its
     /// expiry. Returns the number of rows removed.
     pub fn cleanup_expired(&self) -> Result<u64, StorageError> {
         let cutoff = unix_now().saturating_sub(PREKEY_GRACE_SECONDS);

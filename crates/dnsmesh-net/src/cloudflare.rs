@@ -228,8 +228,8 @@ impl CloudflarePublisher {
     }
 }
 
-/// Longest time resolvers may keep one of our answers.
-const MAX_CACHE_TTL_SECONDS: u32 = 300;
+/// How long resolvers may keep one of our answers. DNSMesh nodes use the same.
+const CACHE_TTL_SECONDS: u32 = 60;
 
 #[async_trait]
 impl DnsRecordWriter for CloudflarePublisher {
@@ -237,19 +237,18 @@ impl DnsRecordWriter for CloudflarePublisher {
         &self,
         name: &str,
         value: &str,
-        ttl_seconds: u32,
+        _ttl_seconds: u32,
     ) -> Result<bool, NetError> {
         // Here the TTL is only how long resolvers may cache the answer:
         // Cloudflare never removes a record on its own, and how long a message
         // is valid is signed into the record. A long cache time on a mailbox
-        // slot would hide the next message put there, so cap it. 60 is the
-        // lowest value Cloudflare accepts.
-        let ttl = ttl_seconds.clamp(60, MAX_CACHE_TTL_SECONDS);
+        // slot would hide the next message put there, so it is always the
+        // shortest one Cloudflare accepts.
         let payload = WriteRecord {
             r#type: "TXT",
             name,
             content: value,
-            ttl,
+            ttl: CACHE_TTL_SECONDS,
             proxied: false,
         };
 
@@ -626,10 +625,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_ttl_is_kept_between_60_and_300() {
+    async fn cache_time_does_not_follow_the_message_lifetime() {
         assert_eq!(published_ttl(30).await, 60);
-        assert_eq!(published_ttl(120).await, 120);
-        assert_eq!(published_ttl(85_800).await, 300);
+        assert_eq!(published_ttl(85_800).await, 60);
     }
 
     /// The `ttl` field Cloudflare receives when asked to publish with `asked`.

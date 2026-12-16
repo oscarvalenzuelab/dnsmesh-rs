@@ -1633,9 +1633,7 @@ async fn legacy_contact_without_a_zone_is_tied_to_the_zone_it_meant() {
 /// The lifetime the sender picks is what both the message and its claim carry.
 #[tokio::test]
 async fn message_lifetime_reaches_the_manifest_and_the_claim() {
-    use dnsmesh_client::addressing::{
-        DEFAULT_TTL_SECONDS, MAX_MESSAGE_TTL_SECONDS, MIN_MESSAGE_TTL_SECONDS,
-    };
+    use dnsmesh_client::addressing::{MAX_MESSAGE_TTL_SECONDS, MIN_MESSAGE_TTL_SECONDS};
     use dnsmesh_client::{ClientError, SendOptions};
     use dnsmesh_core::claim::{claim_rrset_name, ClaimRecord};
 
@@ -1667,7 +1665,7 @@ async fn message_lifetime_reaches_the_manifest_and_the_claim() {
         .await
         .unwrap();
     let m = manifest_for(msg_id).await;
-    assert_eq!(m.exp - m.ts, DEFAULT_TTL_SECONDS);
+    assert_eq!(m.exp - m.ts, 3_600);
 
     let send_for = |ttl_seconds| {
         let alice = &alice;
@@ -1694,12 +1692,14 @@ async fn message_lifetime_reaches_the_manifest_and_the_claim() {
             .unwrap();
         assert_eq!(claim.exp, m.exp);
     }
+    store.clear();
     for ttl in [0, MIN_MESSAGE_TTL_SECONDS - 1, MAX_MESSAGE_TTL_SECONDS + 1] {
         assert!(
             matches!(send_for(ttl).await, Err(ClientError::InvalidConfig(_))),
             "{ttl} must be refused",
         );
     }
+    assert!(store.list_names().is_empty(), "nothing may be published");
 }
 
 /// A prekey can expire while a message encrypted to it is still waiting.
@@ -1730,4 +1730,74 @@ async fn message_outlives_the_prekey_it_was_sent_with() {
     let inbox = bob.receive_messages().await.unwrap();
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].plaintext, b"still here");
+}
+
+/// Counts chunk lookups on the way to an in-memory store.
+struct ChunkCounter {
+    store: Arc<InMemoryDnsStore>,
+    chunk_lookups: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl DnsRecordReader for ChunkCounter {
+    async fn query_txt_record(
+        &self,
+        name: &str,
+    ) -> Result<Option<Vec<String>>, dnsmesh_net::NetError> {
+        if name.starts_with("chunk-") {
+            self.chunk_lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.store.query_txt_record(name).await
+    }
+}
+
+/// Messages stay listed for up to a day. One that can never be opened must
+/// not have its chunks downloaded again on every poll.
+#[tokio::test]
+async fn message_for_a_lost_prekey_costs_no_chunk_lookups() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-lost", store.clone()).await;
+    let bob = make_client("bob-lost", store.clone()).await;
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(1, 3600).await.unwrap();
+    let contact = alice.fetch_identity("bob-lost@mesh.local").await.unwrap();
+    alice.add_contact(contact).await.unwrap();
+    alice
+        .send_message("bob-lost@mesh.local", b"x")
+        .await
+        .unwrap();
+
+    // The same identity on a fresh database: right keys, no prekeys.
+    let reader = Arc::new(ChunkCounter {
+        store: store.clone(),
+        chunk_lookups: 0.into(),
+    });
+    let reinstalled = DmpClient::new(DmpClientConfig {
+        username: "bob-lost".to_string(),
+        passphrase: "passphrase-for-bob-lost".to_string(),
+        domain: "mesh.local".to_string(),
+        kdf_salt: Some(salt("bob-lost")),
+        db_path: None,
+        writer: store.clone(),
+        reader: reader.clone(),
+        rotation_chain_enabled: false,
+    })
+    .await
+    .unwrap();
+    assert!(reinstalled.receive_messages().await.unwrap().is_empty());
+    assert_eq!(reader.chunk_lookups.load(SeqCst), 0);
+
+    // Without a prekey the same client does fetch chunks, and reads it.
+    let contact = alice.fetch_identity("bob-lost@mesh.local").await.unwrap();
+    store.clear();
+    alice.add_contact(contact).await.unwrap();
+    alice
+        .send_message("bob-lost@mesh.local", b"y")
+        .await
+        .unwrap();
+    assert_eq!(reinstalled.receive_messages().await.unwrap().len(), 1);
+    assert!(reader.chunk_lookups.load(SeqCst) > 0);
 }

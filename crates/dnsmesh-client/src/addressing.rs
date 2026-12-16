@@ -84,8 +84,9 @@ pub const SLOT_COUNT: u32 = 10;
 /// otherwise: one hour. After that the recipient can no longer read it.
 pub const DEFAULT_TTL_SECONDS: u64 = 3_600;
 
-/// Shortest lifetime a sender may ask for.
-pub const MIN_MESSAGE_TTL_SECONDS: u64 = 60;
+/// Shortest lifetime a sender may ask for. Resolvers can serve an old answer
+/// for a minute, so anything much shorter could expire unseen.
+pub const MIN_MESSAGE_TTL_SECONDS: u64 = 300;
 
 /// Longest lifetime a sender may ask for: one day less ten minutes.
 ///

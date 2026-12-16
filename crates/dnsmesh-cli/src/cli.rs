@@ -377,7 +377,7 @@ pub struct SendArgs {
     pub trailing: Vec<String>,
 
     /// How long the message waits for the recipient, in seconds
-    /// (60 to 85800). After that it can no longer be read.
+    /// (300 to 85800). After that it can no longer be read.
     #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TTL_SECONDS)]
     pub ttl: u64,
 

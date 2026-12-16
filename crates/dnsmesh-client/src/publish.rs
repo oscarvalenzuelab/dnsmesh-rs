@@ -48,8 +48,8 @@ impl DmpClient {
     /// Generate `count` new prekeys, sign each, publish to the prekey RRset,
     /// and persist private halves to the local prekey store.
     ///
-    /// `ttl_seconds` is applied to BOTH the published TXT record and the
-    /// stored exp field, matching Python `refresh_prekeys`.  Returns the
+    /// `ttl_seconds` sets the signed expiry and the stored one, and is passed
+    /// to the writer as the record's TTL, matching Python `refresh_prekeys`.  Returns the
     /// number of records the writer actually accepted. Also deletes private
     /// halves too old for any message to still need them.
     pub async fn refresh_prekeys(&self, count: u32, ttl_seconds: u64) -> Result<u32, ClientError> {
