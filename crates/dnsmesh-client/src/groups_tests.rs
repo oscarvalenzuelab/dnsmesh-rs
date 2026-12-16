@@ -1238,3 +1238,39 @@ async fn an_address_that_is_too_long_is_refused_at_the_start() {
     let refused = ana.create_group("Club", &["bob"]).unwrap_err();
     assert!(refused.to_string().contains("too long"), "{refused}");
 }
+
+/// Bob left before he heard that the group was closed.
+#[tokio::test(start_paused = true)]
+async fn a_goodbye_after_closing_changes_nothing() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, kim, id) = friends(&server).await;
+    ana.close_group(&id).unwrap();
+    bob.leave_group(&id).unwrap();
+    settle(&[&bob, &ana, &kim]).await;
+    let group = only_group(&ana);
+    assert_eq!((group.state, group.version), (GroupState::Closed, 2));
+    assert_eq!(names(&group), ["ana", "bob", "kim"]);
+    assert_eq!(only_group(&kim).state, GroupState::Closed);
+    // He confirms the end, so ana stops repeating it.
+    age(&bob, &id, RETRY_SECONDS);
+    settle(&[&bob, &ana]).await;
+    let stored = ana.group_store.get(&id).unwrap().unwrap();
+    assert_eq!(find(&stored, &bob.my_spk()).unwrap().acked_version, 2);
+}
+
+/// An app that does not follow the rules says goodbye with a version that is
+/// too new, after it was removed or the group was closed.
+#[tokio::test(start_paused = true)]
+async fn a_goodbye_from_somebody_who_is_out_changes_nothing() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, kim, id) = friends(&server).await;
+    ana.remove_group_member(&id, "bob@mesh.local").unwrap();
+    send_raw(&bob, &ana, &id, 9, GroupKind::Leave, &[]).await;
+    check(&ana).await;
+    assert_eq!(only_group(&ana).version, 2);
+    ana.close_group(&id).unwrap();
+    send_raw(&kim, &ana, &id, 9, GroupKind::Leave, &[]).await;
+    check(&ana).await;
+    let group = only_group(&ana);
+    assert_eq!((group.version, names(&group)), (3, vec!["ana", "kim"]));
+}
