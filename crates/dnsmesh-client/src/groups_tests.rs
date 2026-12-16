@@ -401,14 +401,17 @@ async fn a_missed_change_is_asked_for() {
         })
         .unwrap();
     check(&kim).await;
-    kim.leave_group(&id).unwrap();
-    sync(&kim).await;
 
-    // Kim's goodbye carries version 2, and bob has version 1.
+    // Bob has version 1 and hears of version 2 from kim. Ana is not told,
+    // so only bob's question can make her send the list.
+    send_raw(&kim, &bob, &id, 2, GroupKind::Leave, &[]).await;
     check(&bob).await;
     assert_eq!(only_group(&bob).version, 1);
     sync(&bob).await;
     age(&ana, &id, RETRY_SECONDS);
+    sync(&ana).await;
+    check(&bob).await;
+    assert_eq!(only_group(&bob).version, 1);
     check(&ana).await;
     sync(&ana).await;
     check(&bob).await;
@@ -416,18 +419,78 @@ async fn a_missed_change_is_asked_for() {
 
     // A second hint within the hour does not make him ask again.
     sync(&bob).await;
+    let asks = || bob.group_store.get(&id).unwrap().unwrap().ask_due;
     send_raw(&kim, &bob, &id, 50, GroupKind::Leave, &[]).await;
-    ana.add_group_members(&id, &["kim"]).unwrap();
+    check(&bob).await;
+    assert!(!asks());
+    age(&bob, &id, REMIND_SECONDS);
+    send_raw(&kim, &bob, &id, 50, GroupKind::Leave, &[]).await;
+    check(&bob).await;
+    assert!(asks());
+}
+
+/// Everyone lives somewhere else, and bob has no contacts. After the first
+/// list, which comes with a claim, he finds the rest by himself.
+#[tokio::test(start_paused = true)]
+async fn group_mail_is_read_from_the_servers_of_its_members() {
+    let server = Arc::new(Server::default());
+    let ana = person_at("ana", "a.zone", &server).await;
+    let bob = person_at("bob", "b.zone", &server).await;
+    let kim = person_at("kim", "c.zone", &server).await;
+    pin(&ana, &bob).await;
+    pin(&ana, &kim).await;
+    let id = ana
+        .create_group("Club", &["bob@b.zone", "kim@c.zone"])
+        .unwrap()
+        .id;
+    ana.sync_groups(&["b.zone", "c.zone"]).await.unwrap();
+    bob.receive_via_claim("b.zone").await.unwrap();
+    kim.receive_via_claim("c.zone").await.unwrap();
+    ana.rename_group(&id, "Book club").unwrap();
     sync(&ana).await;
     check(&bob).await;
-    sync(&bob).await;
-    send_raw(&kim, &bob, &id, 51, GroupKind::Leave, &[]).await;
+    assert_eq!(only_group(&bob).name, "Book club", "while invited");
+    bob.join_group(&id).unwrap();
+    kim.join_group(&id).unwrap();
+    settle(&[&ana, &bob, &kim]).await;
+    kim.leave_group(&id).unwrap();
+    sync(&kim).await;
     check(&bob).await;
-    assert!(!bob.group_store.get(&id).unwrap().unwrap().ask_due);
-    age(&bob, &id, REMIND_SECONDS);
-    send_raw(&kim, &bob, &id, 52, GroupKind::Leave, &[]).await;
+    assert!(only_group(&bob).members[2].has_left, "from kim's server");
+
+    // Those who answered find us without claims.
+    settle(&[&ana, &bob, &kim]).await;
+    let claims = || {
+        let names = server.store.list_names();
+        names.iter().filter(|n| n.starts_with("claim-")).count()
+    };
+    let before = claims();
+    assert!(before > 0);
+    ana.rename_group(&id, "Club").unwrap();
+    ana.sync_groups(&["b.zone", "c.zone"]).await.unwrap();
+    assert_eq!(claims(), before);
     check(&bob).await;
-    assert!(bob.group_store.get(&id).unwrap().unwrap().ask_due);
+    assert_eq!(only_group(&bob).name, "Club");
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_syncs_at_once_send_everything_once() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    ana.rename_group(&id, "Lunch").unwrap();
+    let (a, b) = tokio::join!(ana.sync_groups(&[]), ana.sync_groups(&[]));
+    a.unwrap();
+    b.unwrap();
+    let mailbox = format!("mb-{}", hash12(&bob.user_id()));
+    let mut lists = 0;
+    for name in server.store.list_names() {
+        if name.contains(&mailbox) {
+            let records = server.query_txt_record(&name).await.unwrap().unwrap();
+            lists += records.len();
+        }
+    }
+    // The first list and the new one.
+    assert_eq!(lists, 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -568,6 +631,15 @@ async fn closing_ends_the_group_for_everyone() {
         .members
         .iter()
         .all(|m| m.acked_version == 2 || m.ed25519_spk == ana.my_spk()));
+    // Ana repeats herself only if bob's answer was lost, so he says it again.
+    send_raw(&ana, &bob, &id, 2, GroupKind::List, &{
+        let mut last = list_of(&stored);
+        last.members.clear();
+        last.to_bytes().unwrap()
+    })
+    .await;
+    check(&bob).await;
+    assert!(bob.group_store.get(&id).unwrap().unwrap().ack_due);
     assert!(ana.rename_group(&id, "No").is_err());
     assert!(ana.close_group(&id).is_err());
     assert!(bob.leave_group(&id).is_err());
