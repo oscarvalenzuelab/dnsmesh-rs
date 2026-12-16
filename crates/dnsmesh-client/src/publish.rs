@@ -48,15 +48,17 @@ impl DmpClient {
     /// Generate `count` new prekeys, sign each, publish to the prekey RRset,
     /// and persist private halves to the local prekey store.
     ///
-    /// `ttl_seconds` is applied to BOTH the published TXT record and the
-    /// stored exp field, matching Python `refresh_prekeys`.  Returns the
-    /// number of records the writer actually accepted.
+    /// `ttl_seconds` sets the signed expiry and the stored one, and is passed
+    /// to the writer as the record's TTL, matching Python `refresh_prekeys`.  Returns the
+    /// number of records the writer actually accepted. Also deletes private
+    /// halves too old for any message to still need them.
     pub async fn refresh_prekeys(&self, count: u32, ttl_seconds: u64) -> Result<u32, ClientError> {
         let ttl = if ttl_seconds == 0 {
             DEFAULT_PREKEY_TTL_SECONDS
         } else {
             ttl_seconds
         };
+        self.prekeys.cleanup_expired()?;
         // u32 wide enough for u32::MAX prekeys on the wire; cap at usize for the
         // local pool generator.
         let pool = self.prekeys.generate_pool(count as usize, ttl)?;
@@ -76,8 +78,8 @@ impl DmpClient {
             if !ok {
                 continue;
             }
-            // Remember the wire bytes so a future `consume` (phase 2B) can
-            // DELETE the matching record from the writer.
+            // Remember the wire bytes so the matching record can be deleted
+            // from the writer once the prekey is used.
             self.prekeys.record_wire(entry.prekey.prekey_id, &wire)?;
             published = published.saturating_add(1);
         }
@@ -154,9 +156,23 @@ mod tests {
             );
         }
         // wire-record persistence: every live prekey id should round-trip through
-        // get_wire so consume() can DELETE the right TXT.
+        // get_wire so the right TXT is deleted once the prekey is used.
         for id in client.prekeys.list_live_ids().unwrap() {
             assert!(client.prekeys.get_wire(id).unwrap().is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn opening_a_message_retires_its_prekey() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let bob = make_client("bob", store).await;
+        bob.publish_identity(false).await.unwrap();
+        bob.refresh_prekeys(1, 3600).await.unwrap();
+        let contact = bob.fetch_identity("bob@mesh.local").await.unwrap();
+        bob.add_contact(contact).await.unwrap();
+        bob.send_message("bob@mesh.local", b"hi").await.unwrap();
+        assert_eq!(bob.prekeys.count_live().unwrap(), 1);
+        assert_eq!(bob.receive_messages().await.unwrap().len(), 1);
+        assert_eq!(bob.prekeys.count_live().unwrap(), 0);
     }
 }

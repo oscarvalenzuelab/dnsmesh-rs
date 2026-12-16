@@ -8,10 +8,15 @@
 
 use std::sync::Arc;
 
-use dnsmesh_client::addressing::{slot_domain, slot_for_msg_id, SLOT_COUNT};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use dnsmesh_client::addressing::{chunk_domain, msg_key, slot_domain, slot_for_msg_id, SLOT_COUNT};
 use dnsmesh_client::{DmpClient, DmpClientConfig};
+use dnsmesh_core::chunking::MessageChunker;
 use dnsmesh_core::crypto::derive_user_id;
+use dnsmesh_core::erasure;
 use dnsmesh_core::manifest::SlotManifest;
+use dnsmesh_core::message::DMPMessage;
 use dnsmesh_core::prekeys::prekey_rrset_name;
 use dnsmesh_net::{DnsRecordReader, DnsRecordWriter, InMemoryDnsStore};
 
@@ -486,11 +491,10 @@ async fn second_receive_does_not_double_quarantine() {
 #[tokio::test]
 async fn receive_consumes_published_prekey_record() {
     // When receive successfully decrypts a message that used a
-    // recipient prekey, both the local sqlite row AND the published
-    // TXT record must drop. Without the DNS delete, future senders
-    // would still pick that prekey from the live RRset and encrypt
-    // to a public key whose secret has been wiped — making every
-    // subsequent message undecryptable.
+    // recipient prekey, the published TXT record must drop. Without the
+    // DNS delete, future senders would still pick that prekey and encrypt
+    // to a public key whose secret is about to be wiped, so their
+    // messages could not be opened.
     let store = Arc::new(InMemoryDnsStore::new());
 
     let alice = make_client("alice-pkc", store.clone()).await;
@@ -534,7 +538,7 @@ async fn receive_consumes_published_prekey_record() {
     assert_eq!(
         after.len(),
         2,
-        "consume_prekey must DELETE the published TXT in addition to the local row",
+        "using a prekey must delete its published TXT",
     );
 }
 
@@ -1628,4 +1632,299 @@ async fn legacy_contact_without_a_zone_is_tied_to_the_zone_it_meant() {
     assert!(!sam.add_contact(pinned).await.unwrap(), "already pinned");
     assert!(sam.remove_contact("bob@home.zone").await.unwrap());
     assert_eq!(sam.list_contacts().await.unwrap().len(), 2);
+}
+
+/// The lifetime the sender picks is what both the message and its claim carry.
+#[tokio::test]
+async fn message_lifetime_reaches_the_manifest_and_the_claim() {
+    use dnsmesh_client::addressing::{MAX_MESSAGE_TTL_SECONDS, MIN_MESSAGE_TTL_SECONDS};
+    use dnsmesh_client::{ClientError, SendOptions};
+    use dnsmesh_core::claim::{claim_rrset_name, ClaimRecord};
+
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-life", store.clone()).await;
+    let bob = make_client("bob-life", store.clone()).await;
+    bob.publish_identity(false).await.unwrap();
+    let contact = alice.fetch_identity("bob-life@mesh.local").await.unwrap();
+    let bob_id = derive_user_id(&contact.x25519_pk);
+    alice.add_contact(contact).await.unwrap();
+
+    // Find the signed manifest for one message and how long it lives.
+    let manifest_for = |msg_id: [u8; 16]| {
+        let store = store.clone();
+        async move {
+            let name = slot_domain(&bob_id, slot_for_msg_id(&msg_id), "mesh.local");
+            let records = store.query_txt_record(&name).await.unwrap().unwrap();
+            records
+                .iter()
+                .filter_map(|r| SlotManifest::parse_and_verify(r))
+                .map(|(m, _)| m)
+                .find(|m| m.msg_id == msg_id)
+                .unwrap()
+        }
+    };
+
+    let msg_id = alice
+        .send_message("bob-life@mesh.local", b"default")
+        .await
+        .unwrap();
+    let m = manifest_for(msg_id).await;
+    assert_eq!(m.exp - m.ts, 3_600);
+
+    let send_for = |ttl_seconds| {
+        let alice = &alice;
+        async move {
+            let options = SendOptions {
+                ttl_seconds,
+                claim_via: &["provider.zone"],
+            };
+            alice.send("bob-life@mesh.local", b"x", &options).await
+        }
+    };
+    for ttl in [MIN_MESSAGE_TTL_SECONDS, MAX_MESSAGE_TTL_SECONDS] {
+        let sent = send_for(ttl).await.unwrap();
+        assert!(sent.all_claims_published());
+        let m = manifest_for(sent.msg_id).await;
+        assert_eq!(m.exp - m.ts, ttl);
+        // The recipient also checks the expiry inside the message itself.
+        let key = msg_key(&sent.msg_id, &bob_id, &m.sender_spk);
+        let mut blocks = Vec::new();
+        for n in 0..m.data_chunks {
+            let chunk = chunk_domain(&key, n, "mesh.local");
+            let records = store.query_txt_record(&chunk).await.unwrap().unwrap();
+            let wire = B64.decode(records[0].rsplit_once("d=").unwrap().1).unwrap();
+            blocks.push(MessageChunker::new(true).unwrap_block(&wire).unwrap());
+        }
+        let shares: Vec<_> = blocks.iter().map(Vec::as_slice).enumerate().collect();
+        let whole = erasure::decode(&shares, blocks.len(), m.total_chunks as usize).unwrap();
+        let inner = DMPMessage::from_bytes(&whole).unwrap().header;
+        assert_eq!((inner.timestamp, u64::from(inner.ttl)), (m.ts, ttl));
+        let slot = u8::try_from(slot_for_msg_id(&sent.msg_id)).unwrap();
+        let name = claim_rrset_name(&bob_id, slot, "provider.zone").unwrap();
+        let records = store.query_txt_record(&name).await.unwrap().unwrap();
+        let claim = records
+            .iter()
+            .filter_map(|r| ClaimRecord::parse_and_verify(r, None, 60))
+            .find(|c| c.msg_id == sent.msg_id)
+            .unwrap();
+        assert_eq!(claim.exp, m.exp);
+    }
+    store.clear();
+    for ttl in [0, MIN_MESSAGE_TTL_SECONDS - 1, MAX_MESSAGE_TTL_SECONDS + 1] {
+        assert!(
+            matches!(send_for(ttl).await, Err(ClientError::InvalidConfig(_))),
+            "{ttl} must be refused",
+        );
+    }
+    assert!(store.list_names().is_empty(), "nothing may be published");
+}
+
+/// A prekey can expire while a message encrypted to it is still waiting.
+/// The recipient must be able to open it anyway.
+#[tokio::test]
+async fn message_outlives_the_prekey_it_was_sent_with() {
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-grace", store.clone()).await;
+    let bob = make_client("bob-grace", store.clone()).await;
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(1, 2).await.unwrap();
+    let contact = alice.fetch_identity("bob-grace@mesh.local").await.unwrap();
+    let bob_id = derive_user_id(&contact.x25519_pk);
+    alice.add_contact(contact).await.unwrap();
+    let msg_id = alice
+        .send_message("bob-grace@mesh.local", b"still here")
+        .await
+        .unwrap();
+
+    let name = slot_domain(&bob_id, slot_for_msg_id(&msg_id), "mesh.local");
+    let records = store.query_txt_record(&name).await.unwrap().unwrap();
+    let (manifest, _) = SlotManifest::parse_and_verify(&records[0]).unwrap();
+    assert_ne!(manifest.prekey_id, 0, "must be encrypted to the prekey");
+
+    tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
+    // Publishing a new pool must not throw the old key away either.
+    bob.refresh_prekeys(1, 3600).await.unwrap();
+    let inbox = bob.receive_messages().await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].plaintext, b"still here");
+}
+
+/// Counts chunk lookups on the way to an in-memory store.
+struct ChunkCounter {
+    store: Arc<InMemoryDnsStore>,
+    chunk_lookups: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl DnsRecordReader for ChunkCounter {
+    async fn query_txt_record(
+        &self,
+        name: &str,
+    ) -> Result<Option<Vec<String>>, dnsmesh_net::NetError> {
+        if name.starts_with("chunk-") {
+            self.chunk_lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.store.query_txt_record(name).await
+    }
+}
+
+/// Messages stay listed for up to a day. One that can never be opened must
+/// not have its chunks downloaded again on every poll.
+#[tokio::test]
+async fn message_for_a_lost_prekey_costs_no_chunk_lookups() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-lost", store.clone()).await;
+    let bob = make_client("bob-lost", store.clone()).await;
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(1, 3600).await.unwrap();
+    let contact = alice.fetch_identity("bob-lost@mesh.local").await.unwrap();
+    alice.add_contact(contact).await.unwrap();
+    alice
+        .send_message("bob-lost@mesh.local", b"x")
+        .await
+        .unwrap();
+
+    // The same identity on a fresh database: right keys, no prekeys.
+    let reader = Arc::new(ChunkCounter {
+        store: store.clone(),
+        chunk_lookups: 0.into(),
+    });
+    let reinstalled = DmpClient::new(DmpClientConfig {
+        username: "bob-lost".to_string(),
+        passphrase: "passphrase-for-bob-lost".to_string(),
+        domain: "mesh.local".to_string(),
+        kdf_salt: Some(salt("bob-lost")),
+        db_path: None,
+        writer: store.clone(),
+        reader: reader.clone(),
+        rotation_chain_enabled: false,
+    })
+    .await
+    .unwrap();
+    assert!(reinstalled.receive_messages().await.unwrap().is_empty());
+    assert_eq!(reader.chunk_lookups.load(SeqCst), 0);
+
+    // Without a prekey the same client does fetch chunks, and reads it.
+    let contact = alice.fetch_identity("bob-lost@mesh.local").await.unwrap();
+    store.clear();
+    alice.add_contact(contact).await.unwrap();
+    alice
+        .send_message("bob-lost@mesh.local", b"y")
+        .await
+        .unwrap();
+    assert_eq!(reinstalled.receive_messages().await.unwrap().len(), 1);
+    assert!(reader.chunk_lookups.load(SeqCst) > 0);
+}
+
+/// Senders pick from the published prekeys at random, so two messages waiting
+/// for the same recipient can be encrypted to one prekey. Both must open, and
+/// the prekey must be unpublished afterwards.
+#[tokio::test]
+async fn messages_waiting_on_the_same_prekey_all_open() {
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-share", store.clone()).await;
+    let bob = make_client("bob-share", store.clone()).await;
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(1, 3600).await.unwrap();
+    let pool = dnsmesh_core::prekeys::prekey_rrset_name("bob-share", "mesh.local");
+    let published = store.query_txt_record(&pool).await.unwrap().unwrap();
+    let contact = alice.fetch_identity("bob-share@mesh.local").await.unwrap();
+    alice.add_contact(contact).await.unwrap();
+    for text in [&b"one"[..], b"two", b"three"] {
+        alice
+            .send_message("bob-share@mesh.local", text)
+            .await
+            .unwrap();
+    }
+
+    let mut texts: Vec<_> = bob
+        .receive_messages()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.plaintext)
+        .collect();
+    texts.sort();
+    assert_eq!(texts, [&b"one"[..], b"three", b"two"]);
+
+    // Unpublished at once, but a sender with a minute-old copy of the pool
+    // can still reach bob.
+    let left = store.query_txt_record(&pool).await.unwrap();
+    assert!(left.unwrap_or_default().is_empty());
+    assert!(store
+        .publish_txt_record(&pool, &published[0], 3600)
+        .await
+        .unwrap());
+    alice
+        .send_message("bob-share@mesh.local", b"late")
+        .await
+        .unwrap();
+    let late = bob.receive_messages().await.unwrap();
+    assert_eq!(late.len(), 1);
+    assert_eq!(late[0].plaintext, b"late");
+}
+
+/// Accepts records, but never finishes deleting one.
+struct StuckDelete(Arc<InMemoryDnsStore>);
+
+#[async_trait::async_trait]
+impl DnsRecordWriter for StuckDelete {
+    async fn publish_txt_record(
+        &self,
+        name: &str,
+        value: &str,
+        ttl: u32,
+    ) -> Result<bool, dnsmesh_net::NetError> {
+        self.0.publish_txt_record(name, value, ttl).await
+    }
+
+    async fn delete_txt_record(
+        &self,
+        _name: &str,
+        _value: Option<&str>,
+    ) -> Result<bool, dnsmesh_net::NetError> {
+        std::future::pending().await
+    }
+}
+
+/// Unpublishing a used prekey waits on the network, and the user may quit
+/// meanwhile. The message is marked as seen by then, so a first contact must
+/// already be in the intro queue.
+#[tokio::test]
+async fn quitting_while_a_prekey_is_unpublished_keeps_the_intro() {
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-quit", store.clone()).await;
+    let bob = DmpClient::new(DmpClientConfig {
+        username: "bob-quit".to_string(),
+        passphrase: "passphrase-for-bob-quit".to_string(),
+        domain: "mesh.local".to_string(),
+        kdf_salt: Some(salt("bob-quit")),
+        db_path: None,
+        writer: Arc::new(StuckDelete(store.clone())),
+        reader: store.clone(),
+        rotation_chain_enabled: false,
+    })
+    .await
+    .unwrap();
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(1, 3600).await.unwrap();
+    let contact = alice.fetch_identity("bob-quit@mesh.local").await.unwrap();
+    // Bob has a contact, and it is not alice.
+    bob.add_contact(contact.clone()).await.unwrap();
+    alice.add_contact(contact).await.unwrap();
+    alice
+        .send_message("bob-quit@mesh.local", b"hello stranger")
+        .await
+        .unwrap();
+
+    let quit = std::time::Duration::from_secs(1);
+    assert!(tokio::time::timeout(quit, bob.receive_messages())
+        .await
+        .is_err());
+    let waiting = bob.list_intros().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].payload, b"hello stranger");
 }

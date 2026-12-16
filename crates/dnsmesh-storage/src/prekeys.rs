@@ -1,13 +1,11 @@
 //! Sqlite-backed store of one-time prekey *private* keys.
 //!
 //! Mirrors `dmp/core/prekeys.py::PrekeyStore` with one critical
-//! deviation: [`PrekeyStore::consume`] DELETES the row. Python's
-//! implementation kept the row (only meaning to delete it but the bug
-//! was never followed through) and that broke forward secrecy — anyone
-//! who later compromised the sqlite file could decrypt past traffic.
-//! Here, deletion is the actual security guarantee. The `consumed_at`
-//! column added in V2 is an audit/debug aid only; in normal operation
-//! the row is gone before anything observes the timestamp.
+//! deviation: a used prekey does go away. Python's implementation kept the
+//! row, and that broke forward secrecy: anyone who later compromised the
+//! sqlite file could decrypt past traffic. Here [`PrekeyStore::retire`]
+//! leaves a used prekey [`USED_PREKEY_GRACE_SECONDS`] and
+//! [`PrekeyStore::cleanup_expired`] then deletes the row.
 //!
 //! The wire-format [`Prekey`] struct (the public side that gets signed
 //! and published in DNS) lives in `dnsmesh-core`. This module owns the
@@ -31,6 +29,20 @@ use crate::error::StorageError;
 /// a collision. Mirrors the Python `_retry in range(10)` loop, but
 /// surfaces the exhaustion as a real error rather than `RuntimeError`.
 const MAX_PREKEY_ID_RETRIES: u32 = 16;
+
+/// How long a private half stays usable after its prekey expires.
+///
+/// A sender may pick a prekey seconds before it expires, and the message can
+/// then wait this long for the recipient. Senders stop picking the prekey at
+/// its expiry.
+pub const PREKEY_GRACE_SECONDS: u64 = 86_400;
+
+/// How long a private half stays usable after its first use.
+///
+/// Senders pick prekeys at random, so another message may already be waiting
+/// on the same one, and resolvers keep offering a used prekey for a minute
+/// after it is unpublished.
+pub const USED_PREKEY_GRACE_SECONDS: u64 = 600;
 
 /// A freshly-generated prekey + its private half, returned by
 /// [`PrekeyStore::generate_pool`].
@@ -101,8 +113,8 @@ impl PrekeyStore {
     /// side, then drop the private bytes.
     ///
     /// Callers should follow up with [`Self::record_wire`] for each
-    /// returned prekey so [`Self::consume`] can also delete the
-    /// published TXT record from DNS.
+    /// returned prekey so the published TXT record can be deleted from DNS
+    /// once the prekey is used.
     pub fn generate_pool(
         &self,
         count: usize,
@@ -158,8 +170,8 @@ impl PrekeyStore {
 
     /// Remember the signed TXT record bytes published for `prekey_id`.
     ///
-    /// [`Self::consume`] uses this so it can also delete the record from
-    /// DNS, preventing senders from picking already-consumed entries.
+    /// Needed to delete the record from DNS once the prekey is used, so
+    /// senders stop picking it.
     /// No-op if `prekey_id` is unknown.
     pub fn record_wire(&self, prekey_id: u32, wire_record: &str) -> Result<(), StorageError> {
         let conn = self.conn.lock();
@@ -184,22 +196,22 @@ impl PrekeyStore {
         Ok(row.filter(|s| !s.is_empty()))
     }
 
-    /// Return the private key for `prekey_id`, or `None` if absent or
-    /// expired.
+    /// Return the private key for `prekey_id`, or `None` if it is absent,
+    /// [`PREKEY_GRACE_SECONDS`] or more past its expiry, or was first used
+    /// [`USED_PREKEY_GRACE_SECONDS`] or more ago.
     ///
     /// The returned bytes are wrapped in `Zeroizing` so the heap buffer
-    /// is wiped on drop. Match the Python contract: a prekey that has
-    /// passed its `exp` is treated as not-found rather than returned.
+    /// is wiped on drop.
     pub fn get_private_key(
         &self,
         prekey_id: u32,
     ) -> Result<Option<Zeroizing<[u8; X25519_KEY_LEN]>>, StorageError> {
-        let now = unix_now();
+        let cutoff = unix_now().saturating_sub(PREKEY_GRACE_SECONDS);
         let conn = self.conn.lock();
         let row: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT private_key FROM prekeys WHERE prekey_id = ?1 AND exp > ?2",
-                params![prekey_id, i64_secs(now)],
+                params![prekey_id, i64_secs(cutoff)],
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?;
@@ -220,38 +232,22 @@ impl PrekeyStore {
         }
     }
 
-    /// Consume (delete) the prekey for `prekey_id`. Returns `true` if
-    /// something was deleted.
-    ///
-    /// **This is the forward-secrecy fix.** Python only intended to
-    /// delete on consume but the bug left the row in place; a later
-    /// compromise of the sqlite file could then re-derive the session
-    /// key and decrypt past traffic. Here the DELETE is the guarantee:
-    /// once the row is gone, neither this process nor a future attacker
-    /// with the long-term key can recover the prekey scalar.
-    ///
-    /// We update `consumed_at` in the same transaction before the
-    /// delete; the column is purely an audit/debug aid (it's gone with
-    /// the row in the same commit) but provides a single hook in the
-    /// codebase that ties consume() to a timestamp for tracing.
-    pub fn consume(&self, prekey_id: u32) -> Result<bool, StorageError> {
+    /// Mark the prekey for `prekey_id` as used. It stays readable for
+    /// [`USED_PREKEY_GRACE_SECONDS`] and is no longer live. Using it again
+    /// does not extend that. Returns `false` if the prekey is unknown.
+    pub fn retire(&self, prekey_id: u32) -> Result<bool, StorageError> {
         let now = unix_now();
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        // Update consumed_at first as a no-op-on-disk audit hook (the
-        // DELETE below removes the row anyway, but having the UPDATE in
-        // the codepath makes the intent explicit and lets future
-        // tracing/audit hooks tap in at one place).
-        tx.execute(
-            "UPDATE prekeys SET consumed_at = ?1 WHERE prekey_id = ?2",
-            params![i64_secs(now), prekey_id],
+        // `exp` plus the normal grace period is when a prekey dies, so this
+        // makes a used one die after the short grace period instead.
+        let exp = now
+            .saturating_add(USED_PREKEY_GRACE_SECONDS)
+            .saturating_sub(PREKEY_GRACE_SECONDS);
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE prekeys SET exp = MIN(exp, ?1), consumed_at = ?2 WHERE prekey_id = ?3",
+            params![i64_secs(exp), i64_secs(now), prekey_id],
         )?;
-        let removed = tx.execute(
-            "DELETE FROM prekeys WHERE prekey_id = ?1",
-            params![prekey_id],
-        )?;
-        tx.commit()?;
-        Ok(removed > 0)
+        Ok(updated > 0)
     }
 
     /// Number of unexpired prekeys.
@@ -266,13 +262,14 @@ impl PrekeyStore {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
-    /// Delete every expired prekey. Returns the number of rows removed.
+    /// Delete every prekey that [`Self::get_private_key`] no longer returns.
+    /// Returns the number of rows removed.
     pub fn cleanup_expired(&self) -> Result<u64, StorageError> {
-        let now = unix_now();
+        let cutoff = unix_now().saturating_sub(PREKEY_GRACE_SECONDS);
         let conn = self.conn.lock();
         let removed = conn.execute(
             "DELETE FROM prekeys WHERE exp <= ?1",
-            params![i64_secs(now)],
+            params![i64_secs(cutoff)],
         )?;
         Ok(removed as u64)
     }
@@ -375,18 +372,31 @@ mod tests {
     }
 
     #[test]
-    fn consume_deletes_the_row_for_forward_secrecy() {
+    fn a_used_prekey_is_deleted_after_its_short_grace_period() {
         let s = store();
-        let pool = s.generate_pool(1, 3600).unwrap();
-        let id = pool[0].prekey.prekey_id;
-        assert!(s.get_private_key(id).unwrap().is_some());
-        assert!(s.consume(id).unwrap());
-        // The row is GONE — this is the forward-secrecy guarantee.
-        assert!(s.get_private_key(id).unwrap().is_none());
-        // count_live reflects the deletion.
-        assert_eq!(s.count_live().unwrap(), 0);
-        // Second consume returns false (nothing to delete).
-        assert!(!s.consume(id).unwrap());
+        let pool = s.generate_pool(2, 3600).unwrap();
+        let (used, other) = (pool[0].prekey.prekey_id, pool[1].prekey.prekey_id);
+        let age = |seconds: u64| {
+            s.conn
+                .lock()
+                .execute(
+                    "UPDATE prekeys SET exp = exp - ?1",
+                    params![i64_secs(seconds)],
+                )
+                .unwrap()
+        };
+        assert!(s.retire(used).unwrap());
+        assert_eq!(s.list_live_ids().unwrap(), [other]);
+
+        age(USED_PREKEY_GRACE_SECONDS - 60);
+        assert!(s.get_private_key(used).unwrap().is_some());
+        // Using it again does not buy more time.
+        assert!(s.retire(used).unwrap());
+        age(60);
+        assert!(s.get_private_key(used).unwrap().is_none());
+        assert_eq!(s.cleanup_expired().unwrap(), 1);
+        assert!(!s.retire(used).unwrap());
+        assert!(s.get_private_key(other).unwrap().is_some());
     }
 
     #[test]
@@ -403,15 +413,28 @@ mod tests {
     }
 
     #[test]
-    fn expired_prekeys_are_invisible_until_cleanup() {
+    fn expired_prekeys_stay_readable_for_the_grace_period_only() {
         let s = store();
         // ttl_seconds = 0 means exp == now; the > now filter excludes it.
         let pool = s.generate_pool(2, 0).unwrap();
         assert_eq!(s.count_live().unwrap(), 0);
         assert!(s.list_live_ids().unwrap().is_empty());
-        for entry in &pool {
-            assert!(s.get_private_key(entry.prekey.prekey_id).unwrap().is_none());
-        }
+        let readable = || {
+            pool.iter()
+                .filter(|e| s.get_private_key(e.prekey.prekey_id).unwrap().is_some())
+                .count()
+        };
+        assert_eq!(readable(), 2);
+        assert_eq!(s.cleanup_expired().unwrap(), 0);
+
+        s.conn
+            .lock()
+            .execute(
+                "UPDATE prekeys SET exp = exp - ?1",
+                params![i64_secs(PREKEY_GRACE_SECONDS)],
+            )
+            .unwrap();
+        assert_eq!(readable(), 0);
         assert_eq!(s.cleanup_expired().unwrap(), 2);
         assert_eq!(s.cleanup_expired().unwrap(), 0);
     }

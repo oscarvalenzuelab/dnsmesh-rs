@@ -80,11 +80,23 @@ pub fn chunk_domain(msg_key: &str, chunk_num: u32, zone: &str) -> String {
 /// first 4 bytes of `msg_id` so receivers see a roughly-even RRset spread.
 pub const SLOT_COUNT: u32 = 10;
 
-/// Default message TTL in seconds.
+/// How long a message waits for its recipient unless the sender says
+/// otherwise: one hour. After that the recipient can no longer fetch it.
+pub const DEFAULT_TTL_SECONDS: u64 = 3_600;
+
+/// Shortest lifetime a sender may ask for. Resolvers can serve an old answer
+/// for a minute, so anything much shorter could expire unseen.
+pub const MIN_MESSAGE_TTL_SECONDS: u64 = 300;
+
+/// Longest lifetime a sender may ask for: one day less ten minutes.
 ///
-/// Matches Python `DEFAULT_TTL_SECONDS` (5 minutes). The receive-side replay
-/// cache and slot-manifest expiration are sized in concert with this constant.
-pub const DEFAULT_TTL_SECONDS: u64 = 300;
+/// Nodes accept a claim only if it expires within one day of *their* clock,
+/// so asking for the full day would fail for any sender running slightly fast.
+pub const MAX_MESSAGE_TTL_SECONDS: u64 = 85_800;
+
+// A recipient must still hold the prekey when the longest-lived message sent
+// with it arrives.
+const _: () = assert!(MAX_MESSAGE_TTL_SECONDS < dnsmesh_storage::PREKEY_GRACE_SECONDS);
 
 /// Default prekey-pool TTL in seconds, matching Python `refresh_prekeys` (24h).
 pub const DEFAULT_PREKEY_TTL_SECONDS: u64 = 86_400;

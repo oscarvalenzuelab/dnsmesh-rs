@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
+use dnsmesh_client::addressing::DEFAULT_TTL_SECONDS;
 
 /// `dnsmesh` — DMP command-line interface.
 #[derive(Debug, Parser)]
@@ -374,6 +375,11 @@ pub struct SendArgs {
     /// they are NOT used (the To: header drives recipient choice in -t mode).
     #[arg(value_name = "EXTRA_ADDR", hide = true, trailing_var_arg = true)]
     pub trailing: Vec<String>,
+
+    /// How long the message waits for the recipient, in seconds
+    /// (300 to 85800). After that it can no longer be fetched.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TTL_SECONDS)]
+    pub ttl: u64,
 
     /// Also publish a claim record at this provider zone so a
     /// recipient polling the zone can discover the message without

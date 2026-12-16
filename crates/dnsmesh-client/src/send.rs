@@ -6,8 +6,6 @@
 //! erasure-encode, RS-wrap each share, publish chunks, then publish the
 //! signed [`SlotManifest`] at the recipient's mailbox slot.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use dnsmesh_core::chunking::MessageChunker;
 use dnsmesh_core::crypto::derive_user_id;
 use dnsmesh_core::envelope;
@@ -17,7 +15,8 @@ use dnsmesh_core::message::{DMPHeader, DMPMessage, MessageType};
 use dnsmesh_core::prekeys::{prekey_rrset_name, Prekey};
 use rand_core::{OsRng, RngCore};
 
-use crate::addressing::{chunk_domain, msg_key, slot_domain, slot_for_msg_id, DEFAULT_TTL_SECONDS};
+use crate::addressing::{chunk_domain, msg_key, slot_domain, slot_for_msg_id};
+use crate::claim::SendOptions;
 use crate::client::DmpClient;
 use crate::contacts::Contact;
 use crate::error::ClientError;
@@ -67,12 +66,6 @@ fn build_aad(
     let mut out = header.to_bytes();
     out.extend_from_slice(&prekey_id.to_be_bytes());
     out
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 impl DmpClient {
@@ -170,21 +163,24 @@ impl DmpClient {
         recipient: &str,
         plaintext: &[u8],
     ) -> Result<[u8; 16], ClientError> {
-        let contact = self.resolve_contact(recipient)?;
-        self.send_to_contact(&contact, plaintext).await
+        let sent = self
+            .send(recipient, plaintext, &SendOptions::default())
+            .await?;
+        Ok(sent.msg_id)
     }
 
-    /// [`Self::send_message`] for a contact the caller already resolved.
-    pub(crate) async fn send_to_contact(
+    /// Publish a message that stays readable until `exp` (Unix seconds).
+    pub(crate) async fn publish_message(
         &self,
         contact: &Contact,
         plaintext: &[u8],
+        now: u64,
+        exp: u64,
     ) -> Result<[u8; 16], ClientError> {
         let recipient_id = derive_user_id(&contact.x25519_pk);
         let mut msg_id = [0u8; 16];
         OsRng.fill_bytes(&mut msg_id);
-        let now = unix_now();
-        let ttl_u32 = u32::try_from(DEFAULT_TTL_SECONDS).unwrap_or(u32::MAX);
+        let ttl_u32 = u32::try_from(exp.saturating_sub(now)).unwrap_or(u32::MAX);
 
         // Pick a prekey if the recipient has a live pool published.
         let (prekey_id, recipient_pubkey) = match self.pick_recipient_prekey(contact).await {
@@ -259,7 +255,7 @@ impl DmpClient {
             data_chunks,
             prekey_id,
             ts: now,
-            exp: now.saturating_add(u64::from(ttl_u32)),
+            exp,
         };
         let slot_record = manifest.sign(&self.crypto)?;
         let slot = slot_for_msg_id(&msg_id);

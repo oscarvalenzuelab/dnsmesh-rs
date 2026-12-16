@@ -127,11 +127,13 @@ impl DmpClient {
     /// accepted (TOFU mode).
     ///
     /// On a successful decrypt the replay cache learns the
-    /// `(sender_spk, msg_id)` pair and the consumed prekey (if any)
-    /// is deleted from the local prekey store — that's the
-    /// forward-secrecy property: once consumed, a later compromise of
-    /// the long-term key cannot recover this message's session.
+    /// `(sender_spk, msg_id)` pair and the prekey it used (if any) is
+    /// retired: unpublished now, refused after ten minutes, and deleted from
+    /// the local store by the next receive after that. That is the
+    /// forward-secrecy property: once it is deleted, a compromise of the
+    /// long-term key cannot recover this message.
     pub async fn receive_messages(&self) -> Result<Vec<InboxMessage>, ClientError> {
+        self.prekeys.cleanup_expired()?;
         // Pinned-contact set drives the TOFU vs. strict-pin decision.
         // Re-built every call so a contact pinned between two
         // receive_messages() invocations takes effect immediately.
@@ -141,9 +143,7 @@ impl DmpClient {
 
         // Build the zone walk: own zone first (preserves the legacy
         // behavior for same-mesh deployments) then each pinned
-        // contact's zone, deduped. Empty contact.domain (V1/V2 legacy
-        // rows) collapses to own zone; same-domain pins also collapse,
-        // so the common case stays a single walk.
+        // contact's zone, deduped, so the common case stays a single walk.
         //
         // Mirrors Python `_zones_to_poll`. The SENDER publishes
         // manifests under the SENDER's zone (Python `_slot_domain`
@@ -170,6 +170,7 @@ impl DmpClient {
         let answers = query_slots(&self.reader, names).await?;
 
         let mut results: Vec<InboxMessage> = Vec::new();
+        let mut unpublished: HashSet<u32> = HashSet::new();
         let now = unix_now();
 
         for (zone, slots) in zones.iter().zip(answers.chunks(SLOT_COUNT as usize)) {
@@ -256,18 +257,7 @@ impl DmpClient {
                         &manifest.msg_id,
                         Some(manifest.exp),
                     )?;
-                    if manifest.prekey_id != NO_PREKEY {
-                        // Forward secrecy is enforced by the LOCAL
-                        // delete (the prekey scalar is gone after
-                        // consume()), so we always run consume() even
-                        // if the DNS delete fails. Best-effort on the
-                        // local side too: a failure here means the
-                        // next receive pass will see the row and won't
-                        // be able to decrypt anything new, but the
-                        // already-delivered message still rolls into
-                        // `results`.
-                        self.consume_prekey_with_dns(manifest.prekey_id).await;
-                    }
+                    self.retire_prekey(manifest.prekey_id);
                     if quarantine {
                         // Pinned-contacts mode + un-pinned + un-blocked
                         // sender: the message decrypted fine (which
@@ -291,9 +281,16 @@ impl DmpClient {
                             payload: &decoded.plaintext,
                             expires_at: manifest.exp,
                         })?;
-                        continue;
+                    } else {
+                        results.push(decoded);
                     }
-                    results.push(decoded);
+                    // Last, because it waits on the network. The message is
+                    // already marked as seen, so an introduction must be in
+                    // the queue before anything can interrupt us. `results`
+                    // is still lost if the caller drops this future.
+                    if unpublished.insert(manifest.prekey_id) {
+                        self.unpublish_prekey(manifest.prekey_id).await;
+                    }
                 }
             }
         }
@@ -301,72 +298,41 @@ impl DmpClient {
         Ok(results)
     }
 
-    /// Delete a consumed prekey both locally (sqlite row, the actual
-    /// forward-secrecy guarantee) and from the published TXT RRset
-    /// (best-effort cleanup so a future sender doesn't pick a prekey
-    /// whose scalar we've already wiped).
-    ///
-    /// Mirrors Python `_consume_prekey`. Failures of the DNS delete
-    /// are logged via `tracing::warn!` but do not block delivery —
-    /// the message has already decrypted and the user shouldn't see
-    /// a delivery failure for a DNS-cleanup hiccup. The published
-    /// record will rot out at its TTL boundary regardless.
-    pub(crate) async fn consume_prekey_with_dns(&self, prekey_id: u32) {
-        // 1. Look up the wire bytes published for this prekey before
-        //    we drop the local row. record_wire is set at publish time
-        //    by `refresh_prekeys`; if it's missing the row predates
-        //    that wiring or never made it onto the writer.
+    /// Start the short grace period of a prekey that opened a message.
+    /// A failure is logged and does not block delivery.
+    pub(crate) fn retire_prekey(&self, prekey_id: u32) {
+        if prekey_id == NO_PREKEY {
+            return;
+        }
+        if let Err(e) = self.prekeys.retire(prekey_id) {
+            tracing::warn!(prekey_id, error = %e, "used prekey could not be retired");
+        }
+    }
+
+    /// Delete the published record of a used prekey so senders stop picking
+    /// it. Failures are logged and do not block delivery. A record that
+    /// could not be deleted stays published until its server drops it.
+    pub(crate) async fn unpublish_prekey(&self, prekey_id: u32) {
+        if prekey_id == NO_PREKEY {
+            return;
+        }
+        // `refresh_prekeys` stores the published bytes. Nodes delete by
+        // value, so this leaves the rest of the pool alone.
         let wire = match self.prekeys.get_wire(prekey_id) {
-            Ok(w) => w,
+            Ok(Some(wire)) => wire,
+            Ok(None) => return,
             Err(e) => {
-                tracing::warn!(
-                    prekey_id,
-                    error = %e,
-                    "consume_prekey: wire lookup failed; skipping DNS delete",
-                );
-                None
+                tracing::warn!(prekey_id, error = %e, "published prekey lookup failed");
+                return;
             }
         };
-
-        // 2. Best-effort DNS delete of the exact TXT we published.
-        //    Passing `Some(&wire)` matches Python's `value=wire` so we
-        //    only remove the one record we own, not the entire RRset.
-        if let Some(wire_record) = wire {
-            let name = prekey_rrset_name(&self.username, &self.domain);
-            match self
-                .writer
-                .delete_txt_record(&name, Some(&wire_record))
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::warn!(
-                        prekey_id,
-                        name,
-                        "consume_prekey: writer reported no TXT removed",
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        prekey_id,
-                        name,
-                        error = %e,
-                        "consume_prekey: DNS delete failed; record will rot at TTL",
-                    );
-                }
+        let name = prekey_rrset_name(&self.username, &self.domain);
+        match self.writer.delete_txt_record(&name, Some(&wire)).await {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(prekey_id, name, "used prekey was not unpublished"),
+            Err(e) => {
+                tracing::warn!(prekey_id, name, error = %e, "used prekey was not unpublished");
             }
-        }
-
-        // 3. Local delete is the security guarantee. Even if step 2
-        //    failed, after this point neither this process nor a
-        //    later attacker with the long-term key can recover the
-        //    prekey scalar.
-        if let Err(e) = self.prekeys.consume(prekey_id) {
-            tracing::warn!(
-                prekey_id,
-                error = %e,
-                "consume_prekey: local sqlite consume failed; row may be retained",
-            );
         }
     }
 
@@ -394,6 +360,12 @@ impl DmpClient {
             &manifest.recipient_id,
             &manifest.sender_spk,
         );
+        // A message whose prekey is gone can never be opened, and it stays
+        // listed until it expires. Stop here, or every poll would download
+        // its chunks again.
+        if manifest.prekey_id != NO_PREKEY {
+            self.prekeys.get_private_key(manifest.prekey_id).ok()??;
+        }
         let chunker = MessageChunker::new(true);
 
         // Walk every chunk position up to total_chunks, collecting
