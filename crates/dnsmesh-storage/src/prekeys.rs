@@ -36,7 +36,7 @@ const MAX_PREKEY_ID_RETRIES: u32 = 16;
 ///
 /// A sender may pick a prekey seconds before it expires, and the message can
 /// then wait this long for the recipient. Senders stop picking the prekey at
-/// its expiry; only the recipient's copy outlives it.
+/// its expiry.
 pub const PREKEY_GRACE_SECONDS: u64 = 86_400;
 
 /// A freshly-generated prekey + its private half, returned by

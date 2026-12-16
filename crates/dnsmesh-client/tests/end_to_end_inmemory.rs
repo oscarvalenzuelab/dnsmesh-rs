@@ -1801,3 +1801,49 @@ async fn message_for_a_lost_prekey_costs_no_chunk_lookups() {
     assert_eq!(reinstalled.receive_messages().await.unwrap().len(), 1);
     assert!(reader.chunk_lookups.load(SeqCst) > 0);
 }
+
+/// Senders pick from the published prekeys at random, so two messages waiting
+/// for the same recipient can be encrypted to one prekey. Both must open, and
+/// the prekey must still be gone afterwards.
+#[tokio::test]
+async fn messages_waiting_on_the_same_prekey_all_open() {
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-share", store.clone()).await;
+    let bob = make_client("bob-share", store.clone()).await;
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(1, 3600).await.unwrap();
+    let pool = dnsmesh_core::prekeys::prekey_rrset_name("bob-share", "mesh.local");
+    let published = store.query_txt_record(&pool).await.unwrap().unwrap();
+    let contact = alice.fetch_identity("bob-share@mesh.local").await.unwrap();
+    alice.add_contact(contact).await.unwrap();
+    for text in [&b"one"[..], b"two", b"three"] {
+        alice
+            .send_message("bob-share@mesh.local", text)
+            .await
+            .unwrap();
+    }
+
+    let mut texts: Vec<_> = bob
+        .receive_messages()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.plaintext)
+        .collect();
+    texts.sort();
+    assert_eq!(texts, [&b"one"[..], b"three", b"two"]);
+
+    // Gone from DNS, and gone for good: a message to a stale copy of the
+    // prekey no longer opens.
+    let left = store.query_txt_record(&pool).await.unwrap();
+    assert!(left.unwrap_or_default().is_empty());
+    assert!(store
+        .publish_txt_record(&pool, &published[0], 3600)
+        .await
+        .unwrap());
+    alice
+        .send_message("bob-share@mesh.local", b"late")
+        .await
+        .unwrap();
+    assert!(bob.receive_messages().await.unwrap().is_empty());
+}

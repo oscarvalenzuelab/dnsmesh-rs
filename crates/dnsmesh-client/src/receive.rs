@@ -24,7 +24,7 @@
 //!   anywhere — manifest-zone integrity is the load-bearing security
 //!   property.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -131,7 +131,21 @@ impl DmpClient {
     /// is deleted from the local prekey store — that's the
     /// forward-secrecy property: once consumed, a later compromise of
     /// the long-term key cannot recover this message's session.
+    ///
+    /// Prekeys are deleted once the whole pass is done, not message by
+    /// message: senders pick them at random, so two waiting messages may
+    /// share one.
     pub async fn receive_messages(&self) -> Result<Vec<InboxMessage>, ClientError> {
+        let mut used_prekeys = BTreeSet::new();
+        let result = self.poll_slots(&mut used_prekeys).await;
+        self.consume_prekeys(used_prekeys).await;
+        result
+    }
+
+    async fn poll_slots(
+        &self,
+        used_prekeys: &mut BTreeSet<u32>,
+    ) -> Result<Vec<InboxMessage>, ClientError> {
         // Pinned-contact set drives the TOFU vs. strict-pin decision.
         // Re-built every call so a contact pinned between two
         // receive_messages() invocations takes effect immediately.
@@ -257,16 +271,7 @@ impl DmpClient {
                         Some(manifest.exp),
                     )?;
                     if manifest.prekey_id != NO_PREKEY {
-                        // Forward secrecy is enforced by the LOCAL
-                        // delete (the prekey scalar is gone after
-                        // consume()), so we always run consume() even
-                        // if the DNS delete fails. Best-effort on the
-                        // local side too: a failure here means the
-                        // next receive pass will see the row and won't
-                        // be able to decrypt anything new, but the
-                        // already-delivered message still rolls into
-                        // `results`.
-                        self.consume_prekey_with_dns(manifest.prekey_id).await;
+                        used_prekeys.insert(manifest.prekey_id);
                     }
                     if quarantine {
                         // Pinned-contacts mode + un-pinned + un-blocked
@@ -301,6 +306,13 @@ impl DmpClient {
         Ok(results)
     }
 
+    /// Delete every prekey a receive pass used.
+    pub(crate) async fn consume_prekeys(&self, used: BTreeSet<u32>) {
+        for prekey_id in used {
+            self.consume_prekey_with_dns(prekey_id).await;
+        }
+    }
+
     /// Delete a consumed prekey both locally (sqlite row, the actual
     /// forward-secrecy guarantee) and from the published TXT RRset
     /// (best-effort cleanup so a future sender doesn't pick a prekey
@@ -311,7 +323,7 @@ impl DmpClient {
     /// the message has already decrypted and the user shouldn't see
     /// a delivery failure for a DNS-cleanup hiccup. The published
     /// record will rot out at its TTL boundary regardless.
-    pub(crate) async fn consume_prekey_with_dns(&self, prekey_id: u32) {
+    async fn consume_prekey_with_dns(&self, prekey_id: u32) {
         // 1. Look up the wire bytes published for this prekey before
         //    we drop the local row. record_wire is set at publish time
         //    by `refresh_prekeys`; if it's missing the row predates

@@ -27,7 +27,7 @@
 //! `dmp/client/claim_routing.py`) lives at the heartbeat layer and
 //! belongs to a future milestone — callers pass pre-ranked zones in.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use dnsmesh_core::claim::{claim_rrset_name, ClaimRecord, MAX_SLOT};
 use dnsmesh_core::crypto::derive_user_id;
@@ -192,11 +192,12 @@ impl DmpClient {
         let ttl = options.ttl_seconds;
         if !(MIN_MESSAGE_TTL_SECONDS..=MAX_MESSAGE_TTL_SECONDS).contains(&ttl) {
             return Err(ClientError::InvalidConfig(format!(
-                "message lifetime must be {MIN_MESSAGE_TTL_SECONDS} to                  {MAX_MESSAGE_TTL_SECONDS} seconds, got {ttl}",
+                "message lifetime must be {MIN_MESSAGE_TTL_SECONDS} to \
+                 {MAX_MESSAGE_TTL_SECONDS} seconds, got {ttl}",
             )));
         }
-        // The message and its claims share one expiry, so a claim never points
-        // at a message that is already gone.
+        // The message and its claims share one expiry, so a claim does not
+        // outlast its message.
         let now = unix_now();
         let exp = now.saturating_add(ttl);
         // Resolved once, so the message and its claims cannot end up
@@ -271,6 +272,17 @@ impl DmpClient {
     pub async fn receive_via_claim(
         &self,
         provider_zone: &str,
+    ) -> Result<Vec<InboxMessage>, ClientError> {
+        let mut used_prekeys = BTreeSet::new();
+        let result = self.poll_claims(provider_zone, &mut used_prekeys).await;
+        self.consume_prekeys(used_prekeys).await;
+        result
+    }
+
+    async fn poll_claims(
+        &self,
+        provider_zone: &str,
+        used_prekeys: &mut BTreeSet<u32>,
     ) -> Result<Vec<InboxMessage>, ClientError> {
         if provider_zone.is_empty() {
             return Err(ClientError::InvalidConfig(
@@ -359,7 +371,7 @@ impl DmpClient {
                     Some(manifest.exp),
                 )?;
                 if manifest.prekey_id != dnsmesh_core::manifest::NO_PREKEY {
-                    self.consume_prekey_with_dns(manifest.prekey_id).await;
+                    used_prekeys.insert(manifest.prekey_id);
                 }
                 if quarantine {
                     let _ = self.intro_queue.enqueue(NewIntro {
