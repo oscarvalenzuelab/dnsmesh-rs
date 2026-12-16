@@ -407,7 +407,7 @@ fn classify_error(err: &HickoryNetError) -> HostOutcome {
         HickoryNetError::Dns(_)
         | HickoryNetError::Proto(_)
         | HickoryNetError::Truncated
-        | HickoryNetError::ForeignClassRecord => HostOutcome::Failed(Failure::BadReply),
+        | HickoryNetError::ForeignClassRecord { .. } => HostOutcome::Failed(Failure::BadReply),
         _ => HostOutcome::Failed(Failure::NoReply),
     }
 }
