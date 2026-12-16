@@ -40,10 +40,7 @@ impl Contact {
         }
     }
 
-    /// Promote a stored contact into the public type. The domain is read
-    /// from the storage row; an empty string (V1/V2 legacy rows) is
-    /// surfaced verbatim so the receive path can apply its own
-    /// "treat empty as own zone" fallback at one place.
+    /// Promote a stored contact into the public type.
     fn from_stored(stored: StoredContact) -> Self {
         Self {
             username: stored.username,
@@ -261,13 +258,8 @@ impl DmpClient {
         }
     }
 
-    /// List every pinned contact, sorted alphabetically.
-    ///
-    /// The contact's `domain` comes straight from the V3 storage column.
-    /// Rows added before V3 (or rows added without an explicit zone)
-    /// surface an empty `domain`; the receive path treats that as
-    /// "use the local mesh zone" so legacy same-mesh deployments
-    /// keep working without a re-add.
+    /// List every pinned contact, sorted by username, then by zone. Every
+    /// one carries its full, canonically spelled zone.
     ///
     /// The `async` here is API-stable scaffolding for the eventual move to
     /// `spawn_blocking` for the sqlite read.
