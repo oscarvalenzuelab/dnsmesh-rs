@@ -121,9 +121,9 @@ fn three_people_talk_in_a_group() {
     ana.ok(&["group", "remove", "Lunch", "bob@mesh.local"]);
     bob.ok(&["recv"]);
     assert!(bob.ok(&["group", "list"]).contains("closed"));
-    assert!(bob
-        .fails(&["group", "send", "Dinner club", "--message", "Hey"])
-        .contains("not in that group"));
+    // By id, because the new name may or may not have come before the end.
+    let refusal = bob.fails(&["group", "send", short, "--message", "Hey"]);
+    assert!(refusal.contains("not in that group"), "{refusal}");
 
     kim.ok(&["recv"]);
     kim.ok(&["group", "leave", "Lunch"]);
