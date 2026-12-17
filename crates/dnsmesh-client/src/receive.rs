@@ -38,11 +38,12 @@ use dnsmesh_core::manifest::{SlotManifest, NO_PREKEY};
 use dnsmesh_core::message::DMPMessage;
 use dnsmesh_core::prekeys::prekey_rrset_name;
 use dnsmesh_net::{DnsRecordReader, NetError};
-use dnsmesh_storage::NewIntro;
+use dnsmesh_storage::{NewIntro, StoredGroup};
 use futures_util::stream::{self, StreamExt};
 
 use crate::addressing::{chunk_domain, msg_key, slot_domain, SLOT_COUNT};
 use crate::client::DmpClient;
+use crate::contacts::Contact;
 use crate::error::ClientError;
 use crate::groups::{Arrived, Outcome};
 
@@ -160,51 +161,7 @@ impl DmpClient {
         // private messages go to the queue even without any contact.
         let tofu_mode = pinned.is_empty() && !Self::in_a_group(&groups);
 
-        // Build the zone walk: own zone first (preserves the legacy
-        // behavior for same-mesh deployments) then each pinned
-        // contact's and group member's zone, deduped, so the common case
-        // stays a single walk.
-        //
-        // Mirrors Python `_zones_to_poll`. The SENDER publishes
-        // manifests under the SENDER's zone (Python `_slot_domain`
-        // defaults `zone=` to `self.domain`), so a recipient walking
-        // only their own zone would never see traffic from foreign-
-        // zone senders.
-        let mut zones: Vec<String> = Vec::new();
-        let mut seen_zone: HashSet<String> = HashSet::new();
-        zones.push(self.domain.clone());
-        seen_zone.insert(self.domain.clone());
-        for contact in &listed {
-            if seen_zone.insert(contact.domain.clone()) {
-                zones.push(contact.domain.clone());
-            }
-        }
-        let chosen_by_us = zones.len() * SLOT_COUNT as usize;
-        for zone in self.group_zones(&groups, unix_now()) {
-            if seen_zone.insert(zone.clone()) {
-                zones.push(zone);
-            }
-        }
-
-        // Only the lookups run concurrently. Records are still handled one by
-        // one below, because delivery writes the replay cache and consumes
-        // prekeys.
-        let names = zones
-            .iter()
-            .flat_map(|zone| (0..SLOT_COUNT).map(|slot| slot_domain(&self.user_id, slot, zone)))
-            .collect();
-        let mut answers: Vec<SlotAnswer> = Vec::new();
-        for answer in query_slots(&self.reader, names).await {
-            answers.push(match answer {
-                // Whoever runs a group picks these zones. A name that cannot
-                // even be looked up must not stop everybody else's mail.
-                Err(e) if answers.len() >= chosen_by_us => {
-                    tracing::debug!(error = %e, "could not check a group member's server");
-                    None
-                }
-                answer => answer?,
-            });
-        }
+        let (zones, answers) = self.read_mailboxes(&listed, &groups).await?;
 
         let mut results: Vec<InboxMessage> = Vec::new();
         let mut unpublished: HashSet<u32> = HashSet::new();
@@ -312,6 +269,61 @@ impl DmpClient {
         }
 
         Ok(results)
+    }
+
+    /// Look at our mailbox on every server that may hold mail for us. The
+    /// answers come `SLOT_COUNT` per zone, in the order of the zones.
+    async fn read_mailboxes(
+        &self,
+        listed: &[Contact],
+        groups: &[StoredGroup],
+    ) -> Result<(Vec<String>, Vec<SlotAnswer>), ClientError> {
+        // Build the zone walk: own zone first (preserves the legacy
+        // behavior for same-mesh deployments) then each pinned
+        // contact's and group member's zone, deduped, so the common case
+        // stays a single walk.
+        //
+        // Mirrors Python `_zones_to_poll`. The SENDER publishes
+        // manifests under the SENDER's zone (Python `_slot_domain`
+        // defaults `zone=` to `self.domain`), so a recipient walking
+        // only their own zone would never see traffic from foreign-
+        // zone senders.
+        let mut zones: Vec<String> = Vec::new();
+        let mut seen_zone: HashSet<String> = HashSet::new();
+        zones.push(self.domain.clone());
+        seen_zone.insert(self.domain.clone());
+        for contact in listed {
+            if seen_zone.insert(contact.domain.clone()) {
+                zones.push(contact.domain.clone());
+            }
+        }
+        let chosen_by_us = zones.len() * SLOT_COUNT as usize;
+        for zone in self.group_zones(groups, unix_now()) {
+            if seen_zone.insert(zone.clone()) {
+                zones.push(zone);
+            }
+        }
+
+        // Only the lookups run concurrently. Records are still handled one by
+        // one below, because delivery writes the replay cache and consumes
+        // prekeys.
+        let names = zones
+            .iter()
+            .flat_map(|zone| (0..SLOT_COUNT).map(|slot| slot_domain(&self.user_id, slot, zone)))
+            .collect();
+        let mut answers: Vec<SlotAnswer> = Vec::new();
+        for answer in query_slots(&self.reader, names).await {
+            answers.push(match answer {
+                // Whoever runs a group picks these zones. A name that cannot
+                // even be looked up must not stop everybody else's mail.
+                Err(e) if answers.len() >= chosen_by_us => {
+                    tracing::debug!(error = %e, "could not check a group member's server");
+                    None
+                }
+                answer => answer?,
+            });
+        }
+        Ok((zones, answers))
     }
 
     /// Give an opened message its place, and mark it as seen.
