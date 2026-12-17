@@ -56,7 +56,8 @@ pub fn build_envelope(msg: &InboxMessage, sender_address: Option<&str>) -> Vec<u
     let short_id = &msg_id_hex[..msg_id_hex.len().min(12)];
     let short_sender = &sender_hex[..sender_hex.len().min(12)];
 
-    // Resolved real address from the contact store, if available.
+    // Resolved real address from the contact store or the group's member
+    // list, if available.
     // Otherwise the synthetic placeholder. Either form is RFC 5322-
     // legal and parses through mail-parser cleanly on the loop-back
     // path (`dnsmesh send -t` reading mutt's reply stdin).

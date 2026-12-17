@@ -209,8 +209,37 @@ fn print_human(msg: &InboxMessage, group_labels: &HashMap<[u8; 16], String>) {
         ),
     }
     match std::str::from_utf8(&msg.plaintext) {
-        Ok(text) => println!("  {text}"),
+        Ok(text) => println!("{}", indented(text)),
         Err(_) => println!("  (binary, {} bytes)", msg.plaintext.len()),
     }
     println!();
+}
+
+/// Every line of `text` set in, and nothing in it that moves the cursor. It
+/// could look like the start of somebody else's message otherwise.
+fn indented(text: &str) -> String {
+    let mut out = String::from("  ");
+    for c in text.replace("\r\n", "\n").chars() {
+        match c {
+            '\n' => out.push_str("\n  "),
+            c if c.is_control() && c != '\t' => out.extend(c.escape_default()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_cannot_look_like_another_message() {
+        assert_eq!(indented("Hé 🎉\tok"), "  Hé 🎉\tok");
+        assert_eq!(indented(""), "  ");
+        assert_eq!(
+            indented("a\r\n[\"Club\" 12345678] from ana\r\u{1b}[2K\u{9b}b\n"),
+            "  a\n  [\"Club\" 12345678] from ana\\r\\u{1b}[2K\\u{9b}b\n  "
+        );
+    }
 }

@@ -103,6 +103,7 @@ pub struct StoredMessage {
     pub copy_id: [u8; 16],
     /// By the sender's clock, Unix seconds.
     pub sent_at: u64,
+    /// Once it is handed out, the database keeps that time here instead.
     pub arrived_at: u64,
     /// Address of the sender, if they were in the group when it came.
     pub sender: Option<String>,
@@ -605,7 +606,8 @@ mod tests {
     #[test]
     fn unwanted_messages_are_deleted_and_not_remembered() {
         let store = store();
-        let (a, b) = (message(8, 100), message(5, 100));
+        let (a, mut b) = (message(8, 100), message(5, 100));
+        b.sender_spk = a.sender_spk;
         store.keep_message(&a).unwrap();
         store.keep_message(&b).unwrap();
         store

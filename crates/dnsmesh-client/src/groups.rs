@@ -891,7 +891,7 @@ impl DmpClient {
             });
             let Some(sender) = sender else {
                 if verdict == Verdict::Drop {
-                    // Not kept, or it would show if they are added later.
+                    // Not kept, or it could show if we are added again.
                     unwanted.push(message);
                 }
                 continue;

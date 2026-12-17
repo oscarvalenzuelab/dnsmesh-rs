@@ -245,7 +245,8 @@ front. New invites are shown too, and answers that groups wait for are sent.
 ## `group`
 
 Chat with up to 20 people, you included. Everyone gets an encrypted copy of
-their own, and servers do not learn who is in a group.
+their own. Nothing that is published says who is in a group, but a server can
+guess it from many copies sent at once.
 
 ```sh
 dnsmesh group create "Dinner club" ana@mesh.one bob@mesh.two
@@ -264,7 +265,8 @@ dnsmesh group leave "Dinner club"
 Only the person who made a group can add, remove, rename or close. The
 people they add must be pinned contacts. An invite from a contact is
 accepted at once, for up to ten groups of theirs. All others wait for `join`
-or `ignore`, and at most 50 from strangers can wait at once. Messages written before you join are kept for a day.
+or `ignore`, and at most 50 from strangers can wait at once. Messages written before you join are kept for a day, and shown
+if their sender is still in the group.
 
 Instead of the name you can give the start of the id that `group list`
 shows.

@@ -2222,7 +2222,8 @@ async fn a_text_from_before_its_sender_was_added_does_not_show() {
     }
 }
 
-/// Eve comes, writes and is taken off again, all before bob looks.
+/// Bob finds eve's text while she is on the list, and the list without her
+/// later in the same check.
 #[tokio::test(start_paused = true)]
 async fn a_short_stay_is_enough_to_be_heard() {
     let server = Arc::new(Server::default());
