@@ -1,7 +1,7 @@
 //! DMP local persistence for keys, sessions, and message state.
 //!
 //! Each DMP identity owns one sqlite file (`~/.dmp/dmp-rs.sqlite` by
-//! default) holding four tables:
+//! default) holding:
 //!
 //!   - [`prekeys::PrekeyStore`]   — one-time X25519 prekey *private*
 //!     halves. A used prekey is deleted soon after, which is
@@ -12,6 +12,7 @@
 //!     a TTL. Replaces the Python client's JSON-file persistence.
 //!   - [`contacts::ContactStore`]  — persisted address book with the
 //!     `--require-signing-key` trust flag. New in the Rust port.
+//!   - [`groups::GroupStore`]      — group chats and their members.
 //!
 //! Schema is versioned via [`refinery`]; [`connection::OpenedDb::open`]
 //! applies pending migrations on every open. Stores hold a single
@@ -26,6 +27,7 @@
 pub mod connection;
 pub mod contacts;
 pub mod error;
+pub mod groups;
 pub mod intro_queue;
 pub mod prekeys;
 pub mod replay_cache;
@@ -35,6 +37,7 @@ mod migrations;
 pub use connection::{default_db_path, OpenedDb};
 pub use contacts::{Contact, ContactStore, NewContact};
 pub use error::StorageError;
+pub use groups::{GroupState, GroupStore, StoredGroup, StoredMember};
 pub use intro_queue::{IntroQueue, NewIntro, PendingIntro};
 pub use prekeys::{GeneratedPrekey, PrekeyStore, PREKEY_GRACE_SECONDS, USED_PREKEY_GRACE_SECONDS};
 pub use replay_cache::{ReplayCache, DEFAULT_TTL_SECS};

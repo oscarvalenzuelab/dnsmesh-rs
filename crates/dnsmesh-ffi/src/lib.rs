@@ -277,7 +277,7 @@ impl From<dnsmesh_client::ClientError> for FfiError {
     fn from(err: dnsmesh_client::ClientError) -> Self {
         use dnsmesh_client::ClientError as CE;
         match err {
-            CE::InvalidConfig(msg) => Self::InvalidConfig { message: msg },
+            CE::InvalidConfig(msg) | CE::Group(msg) => Self::InvalidConfig { message: msg },
             e @ CE::AmbiguousContact { .. } => Self::InvalidConfig {
                 message: e.to_string(),
             },

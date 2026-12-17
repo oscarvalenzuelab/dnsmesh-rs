@@ -32,18 +32,20 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use dnsmesh_core::chunking::MessageChunker;
 use dnsmesh_core::crypto::{DmpCrypto, EncryptedMessage};
-use dnsmesh_core::envelope;
+use dnsmesh_core::envelope::{self, GroupField};
 use dnsmesh_core::erasure;
 use dnsmesh_core::manifest::{SlotManifest, NO_PREKEY};
 use dnsmesh_core::message::DMPMessage;
 use dnsmesh_core::prekeys::prekey_rrset_name;
-use dnsmesh_net::DnsRecordReader;
-use dnsmesh_storage::NewIntro;
-use futures_util::stream::{self, StreamExt, TryStreamExt};
+use dnsmesh_net::{DnsRecordReader, NetError};
+use dnsmesh_storage::{NewIntro, StoredGroup};
+use futures_util::stream::{self, StreamExt};
 
 use crate::addressing::{chunk_domain, msg_key, slot_domain, SLOT_COUNT};
 use crate::client::DmpClient;
+use crate::contacts::Contact;
 use crate::error::ClientError;
+use crate::groups::{Arrived, Outcome};
 
 /// Wire prefix for a chunk TXT record. Matches `send::chunk_txt_record`
 /// (and Python `DMPDNSRecord(record_type="chunk").to_txt_record()` minus
@@ -76,6 +78,21 @@ pub struct InboxMessage {
     pub sender_label: Option<String>,
 }
 
+/// A message [`DmpClient::fetch_and_decrypt`] opened.
+pub(crate) struct Decoded {
+    message: InboxMessage,
+    group: GroupField,
+}
+
+/// How far we trust whoever sent a message.
+#[derive(Clone, Copy)]
+pub(crate) struct Standing {
+    /// Their private messages wait for the user's decision.
+    pub(crate) quarantine: bool,
+    /// The user blocked them.
+    pub(crate) blocked: bool,
+}
+
 /// Strip the `v=dmp1;t=chunk;d=<b64>` envelope and decode the wrapped
 /// chunk bytes. Returns `None` if the prefix is missing or the trailing
 /// payload is not valid base64.
@@ -94,23 +111,22 @@ type SlotAnswer = Option<Vec<String>>;
 
 /// Look up every name concurrently and return the answers in the order the
 /// names were given, so callers process records exactly as a one-at-a-time
-/// walk would.
+/// walk would. Whether a failed lookup matters is up to the caller.
 pub(crate) async fn query_slots(
     reader: &Arc<dyn DnsRecordReader>,
     names: Vec<String>,
-) -> Result<Vec<SlotAnswer>, ClientError> {
-    let answers = stream::iter(names)
+) -> Vec<Result<SlotAnswer, NetError>> {
+    stream::iter(names)
         .map(|name| {
             let reader = Arc::clone(reader);
             async move { reader.query_txt_record(&name).await }
         })
         .buffered(SLOT_QUERY_CONCURRENCY)
-        .try_collect()
-        .await?;
-    Ok(answers)
+        .collect()
+        .await
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -139,35 +155,13 @@ impl DmpClient {
         // receive_messages() invocations takes effect immediately.
         let listed = self.list_contacts().await?;
         let pinned: HashSet<[u8; 32]> = listed.iter().map(|c| c.ed25519_spk).collect();
-        let tofu_mode = pinned.is_empty();
+        let groups = self.group_store.list()?;
+        let group_peers = self.group_peers(&groups);
+        // Once in a group, people we do not know can reach us, so their
+        // private messages go to the queue even without any contact.
+        let tofu_mode = pinned.is_empty() && !Self::in_a_group(&groups);
 
-        // Build the zone walk: own zone first (preserves the legacy
-        // behavior for same-mesh deployments) then each pinned
-        // contact's zone, deduped, so the common case stays a single walk.
-        //
-        // Mirrors Python `_zones_to_poll`. The SENDER publishes
-        // manifests under the SENDER's zone (Python `_slot_domain`
-        // defaults `zone=` to `self.domain`), so a recipient walking
-        // only their own zone would never see traffic from foreign-
-        // zone senders.
-        let mut zones: Vec<String> = Vec::new();
-        let mut seen_zone: HashSet<String> = HashSet::new();
-        zones.push(self.domain.clone());
-        seen_zone.insert(self.domain.clone());
-        for contact in &listed {
-            if seen_zone.insert(contact.domain.clone()) {
-                zones.push(contact.domain.clone());
-            }
-        }
-
-        // Only the lookups run concurrently. Records are still handled one by
-        // one below, because delivery writes the replay cache and consumes
-        // prekeys.
-        let names = zones
-            .iter()
-            .flat_map(|zone| (0..SLOT_COUNT).map(|slot| slot_domain(&self.user_id, slot, zone)))
-            .collect();
-        let answers = query_slots(&self.reader, names).await?;
+        let (zones, answers) = self.read_mailboxes(&listed, &groups).await?;
 
         let mut results: Vec<InboxMessage> = Vec::new();
         let mut unpublished: HashSet<u32> = HashSet::new();
@@ -211,7 +205,11 @@ impl DmpClient {
                     // Drop hard if the sender is on the denylist. Skip
                     // the decrypt entirely so we don't burn the prekey
                     // for a sender we've already chosen to ignore.
-                    if quarantine && self.intro_queue.is_blocked(&manifest.sender_spk)? {
+                    // Group mail is the exception: see `group_peers`.
+                    let blocked = !in_pinned_set
+                        && !rotation_accepted
+                        && self.intro_queue.is_blocked(&manifest.sender_spk)?;
+                    if quarantine && blocked && !group_peers.contains(&manifest.sender_spk) {
                         continue;
                     }
                     // Rotation-revocation cross-check: a manifest
@@ -252,37 +250,12 @@ impl DmpClient {
                     let Some(decoded) = self.fetch_and_decrypt(&manifest, zone).await else {
                         continue;
                     };
-                    self.replay_cache.record(
-                        &manifest.sender_spk,
-                        &manifest.msg_id,
-                        Some(manifest.exp),
-                    )?;
-                    self.retire_prekey(manifest.prekey_id);
-                    if quarantine {
-                        // Pinned-contacts mode + un-pinned + un-blocked
-                        // sender: the message decrypted fine (which
-                        // means the manifest signature verified and
-                        // the AEAD authenticated), but the user hasn't
-                        // told us they want to talk to this sender
-                        // yet. Persist the plaintext so they can
-                        // review with `dnsmesh intro list/accept/
-                        // trust/block` without us needing the original
-                        // manifest still to be in DNS — chunks expire.
-                        //
-                        // `sender_label` comes from the verified DMPv2
-                        // envelope (or `None` if absent/untrusted) —
-                        // intro UI can render the canonical address
-                        // instead of forcing the user to recognize a
-                        // raw 32-byte SPK.
-                        let _ = self.intro_queue.enqueue(NewIntro {
-                            sender_spk: &manifest.sender_spk,
-                            sender_username: decoded.sender_label.as_deref(),
-                            msg_id: &manifest.msg_id,
-                            payload: &decoded.plaintext,
-                            expires_at: manifest.exp,
-                        })?;
-                    } else {
-                        results.push(decoded);
+                    let standing = Standing {
+                        quarantine,
+                        blocked,
+                    };
+                    if !self.settle(&manifest, decoded, standing, &mut results)? {
+                        continue;
                     }
                     // Last, because it waits on the network. The message is
                     // already marked as seen, so an introduction must be in
@@ -296,6 +269,119 @@ impl DmpClient {
         }
 
         Ok(results)
+    }
+
+    /// Look at our mailbox on every server that may hold mail for us. The
+    /// answers come `SLOT_COUNT` per zone, in the order of the zones.
+    async fn read_mailboxes(
+        &self,
+        listed: &[Contact],
+        groups: &[StoredGroup],
+    ) -> Result<(Vec<String>, Vec<SlotAnswer>), ClientError> {
+        // Build the zone walk: own zone first (preserves the legacy
+        // behavior for same-mesh deployments) then each pinned
+        // contact's and group member's zone, deduped, so the common case
+        // stays a single walk.
+        //
+        // Mirrors Python `_zones_to_poll`. The SENDER publishes
+        // manifests under the SENDER's zone (Python `_slot_domain`
+        // defaults `zone=` to `self.domain`), so a recipient walking
+        // only their own zone would never see traffic from foreign-
+        // zone senders.
+        let mut zones: Vec<String> = Vec::new();
+        let mut seen_zone: HashSet<String> = HashSet::new();
+        zones.push(self.domain.clone());
+        seen_zone.insert(self.domain.clone());
+        for contact in listed {
+            if seen_zone.insert(contact.domain.clone()) {
+                zones.push(contact.domain.clone());
+            }
+        }
+        let chosen_by_us = zones.len() * SLOT_COUNT as usize;
+        for zone in self.group_zones(groups, unix_now()) {
+            if seen_zone.insert(zone.clone()) {
+                zones.push(zone);
+            }
+        }
+
+        // Only the lookups run concurrently. Records are still handled one by
+        // one below, because delivery writes the replay cache and consumes
+        // prekeys.
+        let names = zones
+            .iter()
+            .flat_map(|zone| (0..SLOT_COUNT).map(|slot| slot_domain(&self.user_id, slot, zone)))
+            .collect();
+        let mut answers: Vec<SlotAnswer> = Vec::new();
+        for answer in query_slots(&self.reader, names).await {
+            answers.push(match answer {
+                // Whoever runs a group picks these zones. A name that cannot
+                // even be looked up must not stop everybody else's mail.
+                Err(e) if answers.len() >= chosen_by_us => {
+                    tracing::debug!(error = %e, "could not check a group member's server");
+                    None
+                }
+                answer => answer?,
+            });
+        }
+        Ok((zones, answers))
+    }
+
+    /// Give an opened message its place, and mark it as seen.
+    ///
+    /// `false` if it has to be looked at again on the next check. It then
+    /// stays unseen and its prekey stays in use.
+    pub(crate) fn settle(
+        &self,
+        manifest: &SlotManifest,
+        decoded: Decoded,
+        standing: Standing,
+        inbox: &mut Vec<InboxMessage>,
+    ) -> Result<bool, ClientError> {
+        let Decoded { message, group } = decoded;
+        // Before the message is marked as seen, so that being cut off in
+        // between means doing this again and not losing it.
+        if let GroupField::Tag(tag) = &group {
+            let outcome = self.open_group_message(&Arrived {
+                sender_spk: manifest.sender_spk,
+                sender_label: message.sender_label.as_deref(),
+                blocked: standing.blocked,
+                tag,
+                body: &message.plaintext,
+            })?;
+            if outcome == Outcome::Later {
+                return Ok(false);
+            }
+        }
+        self.replay_cache
+            .record(&manifest.sender_spk, &manifest.msg_id, Some(manifest.exp))?;
+        self.retire_prekey(manifest.prekey_id);
+        if group != GroupField::None || standing.blocked {
+            return Ok(true);
+        }
+        if standing.quarantine {
+            // Pinned-contacts mode + un-pinned sender: the message
+            // decrypted fine (which means the manifest signature verified
+            // and the AEAD authenticated), but the user hasn't told us
+            // they want to talk to this sender yet. Persist the plaintext
+            // so they can review with `dnsmesh intro list/accept/trust/
+            // block` without us needing the original manifest still to be
+            // in DNS — chunks expire. The queue refuses blocked senders.
+            //
+            // `sender_label` comes from the verified DMPv2 envelope (or
+            // `None` if absent/untrusted) — intro UI can render the
+            // canonical address instead of forcing the user to recognize
+            // a raw 32-byte SPK.
+            let _ = self.intro_queue.enqueue(NewIntro {
+                sender_spk: &manifest.sender_spk,
+                sender_username: message.sender_label.as_deref(),
+                msg_id: &manifest.msg_id,
+                payload: &message.plaintext,
+                expires_at: manifest.exp,
+            })?;
+        } else {
+            inbox.push(message);
+        }
+        Ok(true)
     }
 
     /// Start the short grace period of a prekey that opened a message.
@@ -354,7 +440,7 @@ impl DmpClient {
         &self,
         manifest: &SlotManifest,
         zone: &str,
-    ) -> Option<InboxMessage> {
+    ) -> Option<Decoded> {
         let key = msg_key(
             &manifest.msg_id,
             &manifest.recipient_id,
@@ -456,8 +542,14 @@ impl DmpClient {
         // returned unchanged with `claimed_from = None`; v2 envelopes
         // strip the wrapper and surface the canonical `from` claim for
         // SPK-binding verification.
-        let (plaintext, claimed_from) = envelope::decode(&raw_plaintext);
-        let sender_label = match claimed_from {
+        // Group messages name their sender by key, so most skip the lookup.
+        let opened = envelope::open(&raw_plaintext);
+        let wants_label = match &opened.group {
+            GroupField::None => true,
+            GroupField::Invalid => false,
+            GroupField::Tag(tag) => self.needs_sender_label(tag),
+        };
+        let sender_label = match opened.from.filter(|_| wants_label) {
             Some(addr) => {
                 self.resolve_envelope_label(&addr, &manifest.sender_spk)
                     .await
@@ -465,12 +557,15 @@ impl DmpClient {
             None => None,
         };
 
-        Some(InboxMessage {
-            sender_signing_pk: manifest.sender_spk,
-            plaintext,
-            timestamp: outer.header.timestamp,
-            msg_id: outer.header.message_id,
-            sender_label,
+        Some(Decoded {
+            group: opened.group,
+            message: InboxMessage {
+                sender_signing_pk: manifest.sender_spk,
+                plaintext: opened.body,
+                timestamp: outer.header.timestamp,
+                msg_id: outer.header.message_id,
+                sender_label,
+            },
         })
     }
 }
