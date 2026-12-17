@@ -37,9 +37,9 @@ use dnsmesh_core::erasure;
 use dnsmesh_core::manifest::{SlotManifest, NO_PREKEY};
 use dnsmesh_core::message::DMPMessage;
 use dnsmesh_core::prekeys::prekey_rrset_name;
-use dnsmesh_net::DnsRecordReader;
+use dnsmesh_net::{DnsRecordReader, NetError};
 use dnsmesh_storage::NewIntro;
-use futures_util::stream::{self, StreamExt, TryStreamExt};
+use futures_util::stream::{self, StreamExt};
 
 use crate::addressing::{chunk_domain, msg_key, slot_domain, SLOT_COUNT};
 use crate::client::DmpClient;
@@ -110,20 +110,19 @@ type SlotAnswer = Option<Vec<String>>;
 
 /// Look up every name concurrently and return the answers in the order the
 /// names were given, so callers process records exactly as a one-at-a-time
-/// walk would.
+/// walk would. Whether a failed lookup matters is up to the caller.
 pub(crate) async fn query_slots(
     reader: &Arc<dyn DnsRecordReader>,
     names: Vec<String>,
-) -> Result<Vec<SlotAnswer>, ClientError> {
-    let answers = stream::iter(names)
+) -> Vec<Result<SlotAnswer, NetError>> {
+    stream::iter(names)
         .map(|name| {
             let reader = Arc::clone(reader);
             async move { reader.query_txt_record(&name).await }
         })
         .buffered(SLOT_QUERY_CONCURRENCY)
-        .try_collect()
-        .await?;
-    Ok(answers)
+        .collect()
+        .await
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -163,7 +162,8 @@ impl DmpClient {
 
         // Build the zone walk: own zone first (preserves the legacy
         // behavior for same-mesh deployments) then each pinned
-        // contact's and group member's zone, deduped, so the common case stays a single walk.
+        // contact's and group member's zone, deduped, so the common case
+        // stays a single walk.
         //
         // Mirrors Python `_zones_to_poll`. The SENDER publishes
         // manifests under the SENDER's zone (Python `_slot_domain`
@@ -179,7 +179,8 @@ impl DmpClient {
                 zones.push(contact.domain.clone());
             }
         }
-        for zone in self.group_zones(&groups) {
+        let chosen_by_us = zones.len() * SLOT_COUNT as usize;
+        for zone in self.group_zones(&groups, unix_now()) {
             if seen_zone.insert(zone.clone()) {
                 zones.push(zone);
             }
@@ -192,7 +193,18 @@ impl DmpClient {
             .iter()
             .flat_map(|zone| (0..SLOT_COUNT).map(|slot| slot_domain(&self.user_id, slot, zone)))
             .collect();
-        let answers = query_slots(&self.reader, names).await?;
+        let mut answers: Vec<SlotAnswer> = Vec::new();
+        for answer in query_slots(&self.reader, names).await {
+            answers.push(match answer {
+                // Whoever runs a group picks these zones. A name that cannot
+                // even be looked up must not stop everybody else's mail.
+                Err(e) if answers.len() >= chosen_by_us => {
+                    tracing::debug!(error = %e, "could not check a group member's server");
+                    None
+                }
+                answer => answer?,
+            });
+        }
 
         let mut results: Vec<InboxMessage> = Vec::new();
         let mut unpublished: HashSet<u32> = HashSet::new();

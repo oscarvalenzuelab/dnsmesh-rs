@@ -55,6 +55,10 @@ impl DnsRecordWriter for Server {
 #[async_trait]
 impl DnsRecordReader for Server {
     async fn query_txt_record(&self, name: &str) -> Result<Option<Vec<String>>, NetError> {
+        // As real resolvers do.
+        if name.len() > 253 {
+            return Err(NetError::InvalidConfig("name is too long".to_string()));
+        }
         if self.hide.lock().as_ref().is_some_and(|t| name.contains(t)) {
             return Ok(None);
         }
@@ -1379,4 +1383,96 @@ async fn an_invite_that_was_taken_back_is_forgotten() {
     }
     let group = eve.groups().unwrap().pop().unwrap();
     assert_eq!(group.members[1].joined, None, "no longer of interest");
+}
+
+/// Eve puts somebody on a server whose name is too long to look up.
+#[tokio::test(start_paused = true)]
+async fn a_bad_server_in_a_group_does_not_stop_other_mail() {
+    let server = Arc::new(Server::default());
+    let eve = person("eve", &server).await;
+    let ana = person("ana", &server).await;
+    let bob = person("bob", &server).await;
+    pin(&eve, &bob).await;
+    pin(&ana, &bob).await;
+    pin(&bob, &eve).await;
+    pin(&bob, &ana).await;
+    let label = "a".repeat(60);
+    eve.add_contact(Contact {
+        username: "x".to_string(),
+        x25519_pk: [7; 32],
+        ed25519_spk: [7; 32],
+        domain: format!("{label}.{label}.{label}.{label}"),
+    })
+    .await
+    .unwrap();
+    eve.create_group("Trap", &["bob", "x"]).unwrap();
+    sync(&eve).await;
+    check(&bob).await;
+    assert_eq!(only_group(&bob).state, GroupState::Joined);
+    ana.send_message("bob", b"hello").await.unwrap();
+    let seen: Vec<_> = check(&bob).await.into_iter().map(|m| m.plaintext).collect();
+    assert_eq!(seen, [b"hello"]);
+}
+
+/// Ana was away while bob left, and bob has no other reason to look at her
+/// server.
+#[tokio::test(start_paused = true)]
+async fn a_lost_goodbye_is_said_again_across_servers() {
+    let server = Arc::new(Server::default());
+    let ana = person_at("ana", "a.zone", &server).await;
+    let bob = person_at("bob", "b.zone", &server).await;
+    pin(&ana, &bob).await;
+    let id = ana.create_group("Club", &["bob@b.zone"]).unwrap().id;
+    ana.sync_groups(&["b.zone"]).await.unwrap();
+    bob.receive_via_claim("b.zone").await.unwrap();
+    bob.join_group(&id).unwrap();
+    settle(&[&bob, &ana]).await;
+    bob.leave_group(&id).unwrap();
+    bob.group_store
+        .update(&id, |g| {
+            for m in &mut g.members {
+                m.notice_due = false;
+            }
+        })
+        .unwrap();
+    ana.rename_group(&id, "Book club").unwrap();
+    settle(&[&ana, &bob]).await;
+    assert_eq!(names(&only_group(&ana)), ["ana"]);
+
+    let zones = || {
+        let groups = bob.group_store.list().unwrap();
+        bob.group_zones(&groups, unix_now())
+    };
+    assert_eq!(zones(), ["a.zone"]);
+    age(&bob, &id, 7 * DAY);
+    assert_eq!(zones(), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_contact_cannot_put_us_in_any_number_of_groups() {
+    let server = Arc::new(Server::default());
+    let ana = person("ana", &server).await;
+    let bob = person("bob", &server).await;
+    pin(&ana, &bob).await;
+    pin(&bob, &ana).await;
+    let first = ana.create_group("First", &["bob"]).unwrap().id;
+    settle(&[&ana, &bob]).await;
+    ana.remove_group_member(&first, "bob@mesh.local").unwrap();
+    settle(&[&ana, &bob]).await;
+    for n in 1..=MAX_JOINED_UNASKED {
+        ana.create_group(&format!("Group {n}"), &["bob"]).unwrap();
+        settle(&[&ana, &bob]).await;
+    }
+    let invites = || {
+        let groups = bob.groups().unwrap();
+        let invites = groups.iter().filter(|g| g.state == GroupState::Invited);
+        invites.count()
+    };
+    assert_eq!(invites(), 0);
+    ana.create_group("One more", &["bob"]).unwrap();
+    settle(&[&ana, &bob]).await;
+    assert_eq!(invites(), 1);
+    ana.add_group_members(&first, &["bob"]).unwrap();
+    settle(&[&ana, &bob]).await;
+    assert_eq!(invites(), 2);
 }

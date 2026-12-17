@@ -329,7 +329,10 @@ impl DmpClient {
             .map(|slot| claim_rrset_name(&self.user_id, slot, provider_zone))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| ClientError::InvalidConfig(format!("claim_rrset_name: {e}")))?;
-        let answers = query_slots(&self.reader, names).await?;
+        let answers = query_slots(&self.reader, names)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
 
         let now = unix_now();
         let mut delivered: Vec<InboxMessage> = Vec::new();

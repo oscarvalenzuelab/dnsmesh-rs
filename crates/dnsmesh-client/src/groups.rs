@@ -43,10 +43,14 @@ const REMIND_SECONDS: u64 = 60 * 60;
 /// before that end is still on a server after a day.
 const REMEMBER_END_SECONDS: u64 = 2 * DAY;
 
-/// Most open invites from people we do not know, with the ended groups we
+/// Most open invites, with the ended groups we
 /// remember. More are dropped. The sender gets no answer and repeats the
 /// invite for a week, so it can still arrive when there is room.
 const MAX_OPEN_INVITES: usize = 50;
+
+/// Most groups one contact can put us in without asking. From then on they
+/// come as invites. Every group adds servers that each check has to visit.
+const MAX_JOINED_UNASKED: usize = 10;
 
 /// How many people to send to at once.
 const SEND_CONCURRENCY: usize = 4;
@@ -505,6 +509,7 @@ impl DmpClient {
                     return Err(refused("you are not in that group"));
                 }
                 group.state = GroupState::Left;
+                group.changed_at = unix_now();
                 group.ack_due = false;
                 group.ask_due = false;
                 for member in &mut group.members {
@@ -524,7 +529,7 @@ impl DmpClient {
     }
 
     /// Servers to check for group mail, besides those of our contacts.
-    pub(crate) fn group_zones(&self, groups: &[StoredGroup]) -> Vec<String> {
+    pub(crate) fn group_zones(&self, groups: &[StoredGroup], now: u64) -> Vec<String> {
         let me = self.my_spk();
         groups
             .iter()
@@ -536,7 +541,13 @@ impl DmpClient {
                     GroupState::Invited => m.ed25519_spk == g.owner_spk,
                     // Answers to "this group is closed".
                     GroupState::Closed => g.owner_spk == me && m.acked_version < m.since,
-                    GroupState::Left | GroupState::Ignored => false,
+                    // Another list from the owner tells us our goodbye was
+                    // lost.
+                    GroupState::Left => {
+                        m.ed25519_spk == g.owner_spk
+                            && now.abs_diff(g.changed_at) < REPEAT_FOR_SECONDS
+                    }
+                    GroupState::Ignored => false,
                 })
             })
             .filter_map(|m| parse_address(&m.address))
@@ -598,7 +609,7 @@ impl DmpClient {
         }
         let stored = match self.group_store.get(&mail.tag.group_id)? {
             Some(stored) if !stored.members.is_empty() => stored,
-            unknown => return self.open_first_list(mail, list, unknown),
+            unknown => return self.open_first_list(mail, list, unknown.as_ref()),
         };
         if mail.blocked && stored.state != GroupState::Joined {
             return Ok(Outcome::Done);
@@ -607,7 +618,8 @@ impl DmpClient {
         let my_x25519 = self.crypto.public_key_bytes();
         let now = unix_now();
         let owner_address = find(&stored, &stored.owner_spk).map(|m| m.address.clone());
-        let owner_is_contact = self.is_contact(owner_address.as_deref(), &stored.owner_spk)?;
+        let join_unasked = self.is_contact(owner_address.as_deref(), &stored.owner_spk)?
+            && self.may_join_unasked(&stored.owner_spk)?;
         self.group_store.update(&mail.tag.group_id, |group| {
             if version < group.version {
                 return;
@@ -650,11 +662,12 @@ impl DmpClient {
                     return;
                 }
                 // Removed by somebody we know, who wants us back.
-                GroupState::Closed if owner_is_contact => {
+                GroupState::Closed if join_unasked => {
                     group.state = GroupState::Joined;
                     group.ack_due = true;
                 }
-                // We walked away or do not know them, so it is our choice.
+                // We walked away, do not know them or are in many of their
+                // groups, so it is our choice.
                 // An answer about the last time must not count as a yes.
                 GroupState::Left | GroupState::Ignored | GroupState::Closed => {
                     group.state = GroupState::Invited;
@@ -675,13 +688,10 @@ impl DmpClient {
         &self,
         mail: &Arrived<'_>,
         list: MemberList,
-        ended: Option<StoredGroup>,
+        ended: Option<&StoredGroup>,
     ) -> Result<Outcome, ClientError> {
         let me = self.my_spk();
-        if ended
-            .as_ref()
-            .is_some_and(|g| mail.tag.version <= g.version)
-        {
+        if ended.is_some_and(|g| mail.tag.version <= g.version) {
             return Ok(Outcome::Done);
         }
         let now = unix_now();
@@ -725,8 +735,8 @@ impl DmpClient {
         let Some(owner) = owner.filter(|_| invited && !mail.blocked) else {
             return Ok(Outcome::Done);
         };
-        let known = self.is_contact(Some(&owner), &mail.sender_spk)?;
-        if !known {
+        let contact = self.is_contact(Some(&owner), &mail.sender_spk)?;
+        if !contact {
             match mail.sender_label {
                 Some(label) if label == owner => {}
                 // They signed as somebody else than they put in the list.
@@ -734,9 +744,10 @@ impl DmpClient {
                 // Their address could not be looked up, maybe only just now.
                 None => return Ok(Outcome::Later),
             }
-            if !self.has_room_for_invites()? {
-                return Ok(Outcome::Done);
-            }
+        }
+        let join_unasked = contact && self.may_join_unasked(&mail.sender_spk)?;
+        if !join_unasked && !self.has_room_for_invites()? {
+            return Ok(Outcome::Done);
         }
         let group = StoredGroup {
             group_id: mail.tag.group_id,
@@ -744,13 +755,13 @@ impl DmpClient {
             name: list.name.clone(),
             owner_spk: mail.sender_spk,
             version: mail.tag.version,
-            state: if known {
+            state: if join_unasked {
                 GroupState::Joined
             } else {
                 GroupState::Invited
             },
             changed_at: now,
-            ack_due: known,
+            ack_due: join_unasked,
             ask_due: false,
             last_ask_at: 0,
             members: rows_from(list, &[], now),
@@ -776,6 +787,14 @@ impl DmpClient {
             older
         })?;
         Ok(replaced == Some(true))
+    }
+
+    fn may_join_unasked(&self, owner: &[u8; 32]) -> Result<bool, ClientError> {
+        let groups = self.group_store.list()?;
+        let theirs = groups
+            .iter()
+            .filter(|g| g.owner_spk == *owner && g.state == GroupState::Joined);
+        Ok(theirs.count() < MAX_JOINED_UNASKED)
     }
 
     fn has_contact_key(&self, spk: &[u8; 32]) -> Result<bool, ClientError> {
