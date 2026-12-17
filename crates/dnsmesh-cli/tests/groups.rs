@@ -77,7 +77,7 @@ fn three_people_talk_in_a_group() {
     // Bob knows ana and kim does not.
     assert!(!bob.ok(&["recv"]).contains("invites"));
     let invite = kim.ok(&["recv"]);
-    assert!(invite.contains("ana@mesh.local invites you to the group Dinner club"));
+    assert!(invite.contains("ana@mesh.local invites you to the group \"Dinner club\""));
     assert!(!kim.ok(&["recv"]).contains("invites"), "said once");
     kim.ok(&["group", "join", "Dinner club"]);
     ana.ok(&["recv"]);
@@ -85,11 +85,14 @@ fn three_people_talk_in_a_group() {
     assert!(shown.contains("ana@mesh.local  (you, made the group)"));
     assert!(shown.contains("kim@mesh.local\n"), "{shown}");
 
+    let listed = kim.ok(&["group", "list"]);
+    let short = listed.split(' ').next().unwrap();
     let sent = kim.ok(&["group", "send", "Dinner club", "--message", "Friday?"]);
     let id = sent.trim();
     for person in [&ana, &bob] {
         let got = person.ok(&["recv"]);
-        assert!(got.contains("[Dinner club] from kim@mesh.local"), "{got}");
+        let from = format!("[\"Dinner club\" {short}] from kim@mesh.local");
+        assert!(got.contains(&from), "{got}");
         assert!(got.contains("Friday?"));
     }
     let again = [

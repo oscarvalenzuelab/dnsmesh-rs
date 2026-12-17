@@ -239,8 +239,8 @@ dnsmesh recv --maildir ~/Mail/dmp --watch --interval 30
 | `--watch` | Poll on an interval instead of running once. Default interval: 60 seconds. |
 | `--interval <seconds>` | Poll cadence in `--watch` mode. |
 
-Messages to a group come with the group's name in front. New invites are
-shown too, and answers that groups wait for are sent.
+Messages to a group come with the group's name and the start of its id in
+front. New invites are shown too, and answers that groups wait for are sent.
 
 ## `group`
 
@@ -263,7 +263,8 @@ dnsmesh group leave "Dinner club"
 
 Only the person who made a group can add, remove, rename or close. The
 people they add must be pinned contacts. An invite from a contact is
-accepted at once, and one from anybody else waits for `join` or `ignore`.
+accepted at once, for up to ten groups of theirs. All others wait for `join`
+or `ignore`. Messages written before you join are kept for a day.
 
 Instead of the name you can give the start of the id that `group list`
 shows.
@@ -272,7 +273,7 @@ shows.
 |---|---|
 | `--message <text>` | `send`: the text. Read from stdin without it. |
 | `--ttl <seconds>` | `send`: how long the message waits for each person, 300 to 85800. Default: 85800 (about a day). |
-| `--retry <id> --to <addr>` | `send`: send the same text again to people who did not get it. A failed `send` prints the whole command. Whoever has it already sees nothing new. |
+| `--retry <id> --to <addr>` | `send`: send the same text again to people who did not get it. A failed `send` prints the whole command, except for a text that came from stdin. Whoever got it in the last 30 days sees nothing new. |
 | `--claim-via <zone>` | `create`, `add`: also tell this provider zone about the invite, for people on another server who do not have you as a contact. |
 
 Somebody who is removed gets nothing new and keeps what they have.

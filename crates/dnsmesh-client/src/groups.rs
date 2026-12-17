@@ -59,14 +59,15 @@ const MAX_OPEN_INVITES: usize = 50;
 const MAX_JOINED_UNASKED: usize = 10;
 
 /// How long a message waits for us to join, or for the list that names its
-/// sender.
+/// sender. Older ones are dropped at the end of the next check for mail.
 const HOLD_SECONDS: u64 = DAY;
 
 /// How long we remember a message, so that sending it again to us shows
 /// nothing new.
 const REMEMBER_MESSAGE_SECONDS: u64 = 30 * DAY;
 
-/// Most messages that wait. From then on only those of contacts are kept.
+/// Most messages that wait for one group, and for all groups together that we
+/// never heard of. From then on only those of contacts are kept.
 const MAX_HELD_MESSAGES: usize = 1000;
 
 /// How many people to send to at once.
@@ -149,7 +150,8 @@ impl Default for GroupSendOptions<'_> {
     }
 }
 
-/// The second try of a message. Whoever has it already sees nothing new.
+/// The second try of a message. Whoever got it in the last 30 days sees
+/// nothing new.
 ///
 /// This also works for a first try with an id of your own. Save that id
 /// before sending, and a send that was cut off can be tried again.
@@ -254,7 +256,7 @@ fn judge(group: Option<&StoredGroup>, spk: &[u8; 32], version: u64) -> Verdict {
         // It may have overtaken the invite.
         return Verdict::Wait;
     };
-    let listed = find(group, spk).is_some_and(|m| !m.removed);
+    let listed = find(group, spk).is_some_and(is_in);
     match group.state {
         GroupState::Joined if listed => Verdict::Show,
         GroupState::Invited if listed => Verdict::Wait,
@@ -262,6 +264,11 @@ fn judge(group: Option<&StoredGroup>, spk: &[u8; 32], version: u64) -> Verdict {
         _ if version > group.version => Verdict::Wait,
         _ => Verdict::Drop,
     }
+}
+
+/// As far as we know. Somebody can have left before the owner's list says so.
+fn is_in(member: &StoredMember) -> bool {
+    !member.removed && !member.has_left
 }
 
 /// The list as everyone else should see it.
@@ -681,12 +688,13 @@ impl DmpClient {
         let to: Vec<StoredMember> = group
             .members
             .into_iter()
-            .filter(|m| m.ed25519_spk != me && wanted(m))
+            .filter(|m| m.ed25519_spk != me && is_in(m) && wanted(m))
             .collect();
+        let payload = &payload;
         let copies: Vec<Option<GroupCopy>> = stream::iter(to)
-            .map(|member| async {
+            .map(|member| async move {
                 let error = match self
-                    .send_copy(id, &member, &payload, options.ttl_seconds)
+                    .send_copy(id, &member.ed25519_spk, payload, options.ttl_seconds)
                     .await
                 {
                     Ok(true) => None,
@@ -707,22 +715,22 @@ impl DmpClient {
         })
     }
 
-    /// `false` if `member` is not in the group any more, or we are not.
+    /// `false` if they are not in the group any more.
     async fn send_copy(
         &self,
         id: &[u8; 16],
-        member: &StoredMember,
+        spk: &[u8; 32],
         payload: &[u8],
         ttl: u64,
     ) -> Result<bool, ClientError> {
         // Looked up now, because the copies before this one take a while.
-        let still_in = self.group_store.get(id)?.is_some_and(|g| {
-            g.state == GroupState::Joined
-                && find(&g, &member.ed25519_spk).is_some_and(|m| !m.removed && !m.has_left)
-        });
-        if !still_in {
-            return Ok(false);
+        let group = self.group_store.get(id)?.ok_or_else(no_such_group)?;
+        if group.state != GroupState::Joined {
+            return Err(refused("you are not in that group any more"));
         }
+        let Some(member) = find(&group, spk).filter(|m| is_in(m)) else {
+            return Ok(false);
+        };
         if self.has_other_keys(member)? {
             return Err(refused(
                 "your contact with this address has other keys than the group",
@@ -810,14 +818,17 @@ impl DmpClient {
             .before
             .filter(|g| g.state == GroupState::Joined)
             .and_then(|g| find(g, &mail.sender_spk))
-            .filter(|m| !m.removed)
+            .filter(|m| is_in(m))
             .map(|m| m.address.clone());
         if sender.is_none() {
             let group = self.group_store.get(&mail.tag.group_id)?;
             let room = match judge(group.as_ref(), &mail.sender_spk, mail.tag.version) {
                 Verdict::Show => true,
                 Verdict::Wait => {
-                    self.group_store.count_waiting_messages()? < MAX_HELD_MESSAGES
+                    // Strangers can make up groups, and must not use up the
+                    // room of those we know.
+                    let known = group.as_ref().map(|g| &g.group_id);
+                    self.group_store.count_waiting_messages(known)? < MAX_HELD_MESSAGES
                         || self.has_contact_key(&mail.sender_spk)?
                 }
                 Verdict::Drop => false,
@@ -850,20 +861,27 @@ impl DmpClient {
             self.group_store.list()?
         };
         let mut shown = Vec::new();
+        let mut unwanted = Vec::new();
         for message in waiting {
             let spk = message.sender_spk;
             let group = groups.iter().find(|g| g.group_id == message.group_id);
             let accepted = message.sender.clone().filter(|_| {
                 group.is_some_and(|g| matches!(g.state, GroupState::Joined | GroupState::Closed))
             });
+            let member = group.and_then(|g| find(g, &spk));
+            let verdict = judge(group, &spk, message.version);
             let sender = accepted.or_else(|| {
-                let group = group?;
-                let show = judge(Some(group), &spk, message.version) == Verdict::Show;
-                find(group, &spk)
-                    .filter(|_| show)
+                member
+                    .filter(|_| verdict == Verdict::Show)
                     .map(|m| m.address.clone())
             });
-            let Some(sender) = sender else { continue };
+            let Some(sender) = sender else {
+                if verdict == Verdict::Drop {
+                    // Not kept, or it would show if they are added later.
+                    unwanted.push(message);
+                }
+                continue;
+            };
             // They may have been blocked while it waited.
             if self.is_blocked_sender(&spk)? {
                 continue;
@@ -871,9 +889,9 @@ impl DmpClient {
             let tag = GroupMessage {
                 group_id: message.group_id,
                 message_id: message.message_id,
-                key_conflict: self
-                    .contact_at(&sender)?
-                    .is_some_and(|c| c.ed25519_spk != spk),
+                key_conflict: self.contact_at(&sender)?.is_some_and(|c| {
+                    c.ed25519_spk != spk || member.is_some_and(|m| m.x25519_pk != c.x25519_pk)
+                }),
                 sender,
             };
             shown.push((message, tag));
@@ -881,6 +899,7 @@ impl DmpClient {
         let now = unix_now();
         let ours = self.group_store.take_messages(
             shown.iter().map(|(message, _)| message),
+            &unwanted,
             now.saturating_sub(HOLD_SECONDS),
             now.saturating_sub(REMEMBER_MESSAGE_SECONDS),
         )?;

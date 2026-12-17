@@ -244,10 +244,17 @@ impl GroupStore {
         Ok(found)
     }
 
-    pub fn count_waiting_messages(&self) -> Result<usize, StorageError> {
+    /// Messages that were not handed out, for one group, or for all groups
+    /// together that are not stored.
+    pub fn count_waiting_messages(
+        &self,
+        group_id: Option<&[u8; 16]>,
+    ) -> Result<usize, StorageError> {
         Ok(self.conn.lock().query_row(
-            "SELECT count(*) FROM group_messages WHERE body IS NOT NULL",
-            [],
+            "SELECT count(*) FROM group_messages WHERE body IS NOT NULL AND CASE \
+             WHEN ?1 IS NULL THEN group_id NOT IN (SELECT group_id FROM groups) \
+             ELSE group_id = ?1 END",
+            params![group_id],
             |row| row.get(0),
         )?)
     }
@@ -255,11 +262,12 @@ impl GroupStore {
     /// Mark `messages` as handed out and drop their text. Says for each one
     /// whether it is the caller's: another check may have taken it first.
     ///
-    /// Then forgets messages that still wait and arrived before
+    /// Then deletes `unwanted`, messages that still wait and arrived before
     /// `waiting_since`, and handed out ones from before `taken_since`.
     pub fn take_messages<'a>(
         &self,
         messages: impl IntoIterator<Item = &'a StoredMessage>,
+        unwanted: &[StoredMessage],
         waiting_since: u64,
         taken_since: u64,
     ) -> Result<Vec<bool>, StorageError> {
@@ -276,6 +284,13 @@ impl GroupStore {
                 Ok(changed == 1)
             })
             .collect::<Result<_, StorageError>>()?;
+        for m in unwanted {
+            tx.execute(
+                "DELETE FROM group_messages WHERE group_id = ?1 \
+                 AND sender_spk = ?2 AND message_id = ?3 AND body IS NOT NULL",
+                params![m.group_id, m.sender_spk, m.message_id],
+            )?;
+        }
         tx.execute(
             "DELETE FROM group_messages \
              WHERE arrived_at < CASE WHEN body IS NULL THEN ?2 ELSE ?1 END",
@@ -551,15 +566,18 @@ mod tests {
         store.keep_message(&again).unwrap();
         let waiting = [a.clone(), b.clone()];
         assert_eq!(store.waiting_messages().unwrap(), waiting);
-        assert_eq!(store.count_waiting_messages().unwrap(), 2);
+        assert_eq!(store.count_waiting_messages(None).unwrap(), 2);
 
-        assert_eq!(store.take_messages([&a], 0, 0).unwrap(), [true]);
+        assert_eq!(store.take_messages([&a], &[], 0, 0).unwrap(), [true]);
         assert_eq!(store.waiting_messages().unwrap(), [b]);
         // Two checks for mail at once both saw it waiting.
-        assert_eq!(store.take_messages(&waiting, 0, 0).unwrap(), [false, true]);
+        assert_eq!(
+            store.take_messages(&waiting, &[], 0, 0).unwrap(),
+            [false, true]
+        );
         store.keep_message(&again).unwrap();
         assert_eq!(store.waiting_messages().unwrap(), []);
-        assert_eq!(store.count_waiting_messages().unwrap(), 0);
+        assert_eq!(store.count_waiting_messages(None).unwrap(), 0);
     }
 
     #[test]
@@ -578,18 +596,47 @@ mod tests {
             store.keep_message(m).unwrap();
         }
         assert_eq!(store.waiting_messages().unwrap(), [a, b.clone(), c.clone()]);
-        store.take_messages([&b], 0, 0).unwrap();
+        store.take_messages([&b], &[], 0, 0).unwrap();
         store.drop_waiting_messages(&[1; 16]).unwrap();
         assert_eq!(store.waiting_messages().unwrap(), [c]);
+    }
+
+    #[test]
+    fn unwanted_messages_are_deleted_and_not_remembered() {
+        let store = store();
+        let (a, b) = (message(8, 100), message(5, 100));
+        store.keep_message(&a).unwrap();
+        store.keep_message(&b).unwrap();
+        store
+            .take_messages([], std::slice::from_ref(&a), 0, 0)
+            .unwrap();
+        assert_eq!(store.waiting_messages().unwrap().len(), 1);
+        store.keep_message(&a).unwrap();
+        assert_eq!(store.waiting_messages().unwrap(), [b, a]);
+    }
+
+    #[test]
+    fn known_groups_are_counted_apart() {
+        let store = store();
+        assert!(store.insert(&group(1)).unwrap());
+        for (n, id) in [(1, 1), (2, 2), (3, 2), (4, 3)] {
+            let mut m = message(n, 100);
+            m.group_id = [id; 16];
+            store.keep_message(&m).unwrap();
+        }
+        let count = |id: Option<[u8; 16]>| store.count_waiting_messages(id.as_ref()).unwrap();
+        assert_eq!(count(None), 3);
+        assert_eq!(count(Some([1; 16])), 1);
+        assert_eq!(count(Some([2; 16])), 2);
     }
 
     #[test]
     fn waiting_and_taken_messages_expire_apart() {
         let store = store();
         let remembered = |m: &StoredMessage| {
-            let before = store.count_waiting_messages().unwrap();
+            let before = store.count_waiting_messages(None).unwrap();
             store.keep_message(m).unwrap();
-            store.count_waiting_messages().unwrap() == before
+            store.count_waiting_messages(None).unwrap() == before
         };
         let (a, b, c, d) = (
             message(1, 99),
@@ -600,7 +647,7 @@ mod tests {
         for m in [&a, &b, &c, &d] {
             store.keep_message(m).unwrap();
         }
-        store.take_messages([&c, &d], 100, 50).unwrap();
+        store.take_messages([&c, &d], &[], 100, 50).unwrap();
         assert_eq!(store.waiting_messages().unwrap(), [b]);
         assert!(remembered(&d));
         assert!(!remembered(&c));

@@ -55,10 +55,13 @@ async fn poll_once(
 ) -> Result<()> {
     let client = &built.client;
     let invites = open_invites(client)?;
-    let mut inbox = client
+    // Handed out before anything else can fail, because it comes only once.
+    let inbox = client
         .receive_messages()
         .await
         .context("polling mailbox slots")?;
+    hand_out(client, maildir_root, &inbox).await?;
+    let mut shown = inbox.len();
     // Each `--claim-via` provider zone gets its own sweep through the
     // claim path. Replay-cache + intro-queue routing are shared, so
     // double-discovery (one zone publishes for the same message twice,
@@ -68,9 +71,12 @@ async fn poll_once(
             .receive_via_claim(zone)
             .await
             .with_context(|| format!("polling claim provider zone {zone}"))?;
-        inbox.extend(from_claims);
+        hand_out(client, maildir_root, &from_claims).await?;
+        shown += from_claims.len();
     }
-    hand_out(client, maildir_root, &inbox).await?;
+    if shown == 0 && maildir_root.is_none() {
+        println!("(no new messages)");
+    }
     for (id, invite) in open_invites(client)? {
         if !invites.contains_key(&id) {
             eprintln!("{invite}");
@@ -91,7 +97,7 @@ fn open_invites(client: &DmpClient) -> Result<BTreeMap<[u8; 16], String>> {
         .map(|g| {
             let id = group::short(&g.id);
             let text = format!(
-                "{} invites you to the group {}. To join:\n  dnsmesh group join {id}",
+                "{} invites you to the group {:?}. To join:\n  dnsmesh group join {id}",
                 g.owner, g.name
             );
             (g.id, text)
@@ -105,9 +111,6 @@ async fn hand_out(
     inbox: &[InboxMessage],
 ) -> Result<()> {
     if inbox.is_empty() {
-        if maildir_root.is_none() {
-            println!("(no new messages)");
-        }
         return Ok(());
     }
 
@@ -138,13 +141,17 @@ async fn hand_out(
             );
         }
     } else {
-        let names: HashMap<[u8; 16], String> = client
+        let labels: HashMap<[u8; 16], String> = client
             .groups()?
             .into_iter()
-            .map(|g| (g.id, g.name))
+            .map(|g| {
+                // Quoted, because somebody else chose the name.
+                let label = format!("{:?} {}", g.name, group::short(&g.id));
+                (g.id, label)
+            })
             .collect();
         for msg in inbox {
-            print_human(msg, &names);
+            print_human(msg, &labels);
         }
     }
     Ok(())
@@ -170,7 +177,7 @@ fn short_id(msg: &InboxMessage) -> String {
     s[..s.len().min(12)].to_string()
 }
 
-fn print_human(msg: &InboxMessage, group_names: &HashMap<[u8; 16], String>) {
+fn print_human(msg: &InboxMessage, group_labels: &HashMap<[u8; 16], String>) {
     let sender = hex::encode(msg.sender_signing_pk);
     let short_sender = &sender[..sender.len().min(16)];
     let msg_id = hex::encode(msg.msg_id);
@@ -180,10 +187,10 @@ fn print_human(msg: &InboxMessage, group_names: &HashMap<[u8; 16], String>) {
     // inbound DMPv2 envelope's `from` claim resolved back to an
     // IdentityRecord pinning the same Ed25519 key as the manifest.
     let label = if let Some(tag) = &msg.group {
-        let name = group_names
+        let group = group_labels
             .get(&tag.group_id)
             .map_or("group", String::as_str);
-        print!("[{name}] ");
+        print!("[{group}] ");
         if tag.key_conflict {
             print!("(not the key you have for this contact) ");
         }

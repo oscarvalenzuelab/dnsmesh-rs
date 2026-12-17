@@ -2,9 +2,9 @@
 //!
 //! Mirrors Python `DMPClient.receive_messages` (lines 879-1023 of
 //! `dmp/client/client.py`) plus `_fetch_and_decrypt` (lines 1503-1628),
-//! trimmed to the M3 phase-2B surface: walk the union of (our own zone,
-//! every pinned contact's zone), poll the 10 mailbox slots under each
-//! one, verify each manifest, fetch + reassemble + decrypt under the
+//! trimmed to the M3 phase-2B surface: walk the union of our own zone and
+//! the zones of every pinned contact and group member, poll the 10 mailbox
+//! slots under each one, verify each manifest, fetch + reassemble + decrypt under the
 //! SAME zone the manifest came from, and dedupe via the replay cache.
 //! The Python receive_messages additionally supports M10 claim routing
 //! and the intro-queue quarantine flow; those land in follow-ups.
@@ -14,8 +14,8 @@
 //! - **TOFU fallback**: when the local contact store has zero pinned
 //!   contacts we accept any signature-valid manifest. This matches
 //!   Python's "no pinned signing keys" branch and keeps fresh-onboarding
-//!   usable. Once the user pins any contact, only that contact's
-//!   `sender_spk` is honored.
+//!   usable. Once the user pins a contact or joins a group, private
+//!   messages from anybody else wait in the intro queue.
 //! - **Chunk-zone integrity**: chunk RRsets for an accepted manifest
 //!   are looked up under the SAME zone the manifest came from
 //!   (`fetch_and_decrypt(zone)` takes the source zone verbatim). A
@@ -83,8 +83,8 @@ pub struct InboxMessage {
 
 /// A message [`DmpClient::fetch_and_decrypt`] opened.
 pub(crate) struct Decoded {
-    message: InboxMessage,
-    group: GroupField,
+    pub(crate) message: InboxMessage,
+    pub(crate) group: GroupField,
 }
 
 /// How far we trust whoever sent a message.
@@ -140,10 +140,15 @@ impl DmpClient {
     /// this client out of its 10 mailbox slots.
     ///
     /// Returns the list of newly-delivered messages. Replay-cache hits,
-    /// signature failures, expired manifests, and (in pinned-contacts
-    /// mode) manifests from un-pinned senders are silently skipped. If
-    /// no contacts are pinned, every signature-valid manifest is
-    /// accepted (TOFU mode).
+    /// signature failures and expired manifests are silently skipped. If
+    /// no contacts are pinned and we are in no group, every signature-valid
+    /// manifest is accepted (TOFU mode). Otherwise private messages from
+    /// un-pinned senders go to the intro queue.
+    ///
+    /// Group messages have [`InboxMessage::group`] set. Those that cannot be
+    /// shown yet are stored and returned by a later call.
+    ///
+    /// Every message is returned once. Whoever calls this has to save it.
     ///
     /// On a successful decrypt the replay cache learns the
     /// `(sender_spk, msg_id)` pair and the prekey it used (if any) is
@@ -362,7 +367,13 @@ impl DmpClient {
                 copy_id: message.msg_id,
                 sent_at: message.timestamp,
                 body: &message.plaintext,
-            })?;
+            });
+            // The other messages of this check are already marked as seen, so
+            // they must reach the caller. This one is looked at again.
+            let outcome = outcome.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "a group message could not be handled");
+                Outcome::Later
+            });
             if outcome == Outcome::Later {
                 return Ok(false);
             }

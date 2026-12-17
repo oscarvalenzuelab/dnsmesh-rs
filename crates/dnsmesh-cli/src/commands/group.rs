@@ -1,7 +1,7 @@
 //! `dnsmesh group ...`: group chats.
 //!
 //! Every change is stored first and then sent. What could not be sent is
-//! tried again by the next `dnsmesh recv`.
+//! tried again by `dnsmesh recv`, five minutes later at the earliest.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -41,7 +41,7 @@ async fn act(client: &DmpClient, cmd: GroupCmd) -> Result<()> {
             via,
         } => {
             let group = client.create_group(&name, &strs(&contacts))?;
-            println!("made {} ({})", group.name, short(&group.id));
+            println!("made {:?} ({})", group.name, short(&group.id));
             claim_via = via.claim_via;
         }
         GroupCmd::List => {
@@ -51,7 +51,7 @@ async fn act(client: &DmpClient, cmd: GroupCmd) -> Result<()> {
             }
             for group in groups {
                 println!(
-                    "{}  {:<8} {:>2} people  {}  (by {})",
+                    "{}  {:<8} {:>2} people  {:?}  (by {})",
                     short(&group.id),
                     state(&group),
                     group.members.len(),
@@ -85,7 +85,7 @@ async fn act(client: &DmpClient, cmd: GroupCmd) -> Result<()> {
         GroupCmd::Close { group } => client.close_group(&find(client, &group)?.id)?,
         GroupCmd::Join { group } => {
             let group = client.join_group(&find(client, &group)?.id)?;
-            println!("joined {}", group.name);
+            println!("joined {:?}", group.name);
         }
         GroupCmd::Ignore { group } => client.ignore_group(&find(client, &group)?.id)?,
         GroupCmd::Leave { group } => client.leave_group(&find(client, &group)?.id)?,
@@ -130,7 +130,9 @@ async fn send(
     retry: Option<[u8; 16]>,
     to: &[String],
 ) -> Result<()> {
+    let mut given = String::new();
     let text = if let Some(text) = message {
+        given = format!(" --message={}", quoted(&text));
         text.into_bytes()
     } else {
         let mut text = Vec::new();
@@ -166,14 +168,24 @@ async fn send(
         }
     }
     if failed > 0 {
+        let how = if given.is_empty() {
+            "give this command the same text on stdin"
+        } else {
+            "use"
+        };
         bail!(
-            "{failed} of {} copies were not sent. To send the same text only to them:\n  \
-             dnsmesh group send {} --ttl {ttl} --retry {id}{again}",
+            "{failed} of {} copies were not sent. To send the same text only to them, {how}:\n  \
+             dnsmesh group send {} --ttl {ttl} --retry {id}{again}{given}",
             sent.copies.len(),
-            short(&group.id),
+            hex::encode(group.id),
         );
     }
     Ok(())
+}
+
+/// `text` as one word for a shell.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 fn show(group: &Group) {
@@ -296,6 +308,16 @@ mod tests {
             let error = pick(all(), wanted).unwrap_err().to_string();
             assert!(error.contains(reason), "{wanted}: {error}");
         }
+    }
+
+    #[test]
+    fn a_shell_reads_a_quoted_text_as_it_was() {
+        let text = "It's $HOME `date` \"x\" \\ !\n-- ok";
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("printf %s {}", quoted(text))])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), text);
     }
 
     #[test]
