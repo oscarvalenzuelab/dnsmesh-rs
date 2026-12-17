@@ -90,6 +90,16 @@ impl Default for SendOptions<'_> {
     }
 }
 
+pub(crate) fn check_message_ttl(ttl: u64) -> Result<(), ClientError> {
+    if (MIN_MESSAGE_TTL_SECONDS..=MAX_MESSAGE_TTL_SECONDS).contains(&ttl) {
+        return Ok(());
+    }
+    Err(ClientError::InvalidConfig(format!(
+        "message lifetime must be {MIN_MESSAGE_TTL_SECONDS} to \
+         {MAX_MESSAGE_TTL_SECONDS} seconds, got {ttl}",
+    )))
+}
+
 impl ClaimSend {
     /// True when every requested provider zone accepted the claim.
     #[must_use]
@@ -207,12 +217,7 @@ impl DmpClient {
         options: &SendOptions<'_>,
     ) -> Result<ClaimSend, ClientError> {
         let ttl = options.ttl_seconds;
-        if !(MIN_MESSAGE_TTL_SECONDS..=MAX_MESSAGE_TTL_SECONDS).contains(&ttl) {
-            return Err(ClientError::InvalidConfig(format!(
-                "message lifetime must be {MIN_MESSAGE_TTL_SECONDS} to \
-                 {MAX_MESSAGE_TTL_SECONDS} seconds, got {ttl}",
-            )));
-        }
+        check_message_ttl(ttl)?;
         // The message and its claims share one expiry, so a claim does not
         // outlast its message.
         let now = unix_now();
@@ -407,7 +412,7 @@ impl DmpClient {
                     quarantine,
                     blocked,
                 };
-                if !self.settle(&manifest, decoded, standing, &mut delivered)? {
+                if !self.settle(&manifest, decoded, standing, &groups, &mut delivered)? {
                     continue;
                 }
                 // Last, for the same reason as in `receive_messages`.

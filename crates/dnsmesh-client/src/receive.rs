@@ -2,20 +2,19 @@
 //!
 //! Mirrors Python `DMPClient.receive_messages` (lines 879-1023 of
 //! `dmp/client/client.py`) plus `_fetch_and_decrypt` (lines 1503-1628),
-//! trimmed to the M3 phase-2B surface: walk the union of (our own zone,
-//! every pinned contact's zone), poll the 10 mailbox slots under each
-//! one, verify each manifest, fetch + reassemble + decrypt under the
+//! trimmed to the M3 phase-2B surface: walk the union of our own zone and
+//! the zones of every pinned contact and group member, poll the 10 mailbox
+//! slots under each one, verify each manifest, fetch + reassemble + decrypt under the
 //! SAME zone the manifest came from, and dedupe via the replay cache.
-//! The Python receive_messages additionally supports M10 claim routing
-//! and the intro-queue quarantine flow; those land in follow-ups.
+//! Claim routing is in `claim.rs`.
 //!
 //! Deviations vs. Python:
 //!
 //! - **TOFU fallback**: when the local contact store has zero pinned
 //!   contacts we accept any signature-valid manifest. This matches
 //!   Python's "no pinned signing keys" branch and keeps fresh-onboarding
-//!   usable. Once the user pins any contact, only that contact's
-//!   `sender_spk` is honored.
+//!   usable. Once the user pins a contact or joins a group, private
+//!   messages from anybody else wait in the intro queue.
 //! - **Chunk-zone integrity**: chunk RRsets for an accepted manifest
 //!   are looked up under the SAME zone the manifest came from
 //!   (`fetch_and_decrypt(zone)` takes the source zone verbatim). A
@@ -45,7 +44,7 @@ use crate::addressing::{chunk_domain, msg_key, slot_domain, SLOT_COUNT};
 use crate::client::DmpClient;
 use crate::contacts::Contact;
 use crate::error::ClientError;
-use crate::groups::{Arrived, Outcome};
+use crate::groups::{Arrived, GroupMessage, Outcome};
 
 /// Wire prefix for a chunk TXT record. Matches `send::chunk_txt_record`
 /// (and Python `DMPDNSRecord(record_type="chunk").to_txt_record()` minus
@@ -76,12 +75,15 @@ pub struct InboxMessage {
     /// when no envelope was present, the claim failed canonicalization,
     /// DNS lookup failed, or the resolved record's SPK did not match.
     pub sender_label: Option<String>,
+    /// Set if this was written to a group. It is then not a private message,
+    /// and the sender's address is in here.
+    pub group: Option<GroupMessage>,
 }
 
 /// A message [`DmpClient::fetch_and_decrypt`] opened.
 pub(crate) struct Decoded {
-    message: InboxMessage,
-    group: GroupField,
+    pub(crate) message: InboxMessage,
+    pub(crate) group: GroupField,
 }
 
 /// How far we trust whoever sent a message.
@@ -137,10 +139,15 @@ impl DmpClient {
     /// this client out of its 10 mailbox slots.
     ///
     /// Returns the list of newly-delivered messages. Replay-cache hits,
-    /// signature failures, expired manifests, and (in pinned-contacts
-    /// mode) manifests from un-pinned senders are silently skipped. If
-    /// no contacts are pinned, every signature-valid manifest is
-    /// accepted (TOFU mode).
+    /// signature failures and expired manifests are silently skipped. If
+    /// no contacts are pinned and we are in no group, every signature-valid
+    /// manifest is accepted (TOFU mode). Otherwise private messages from
+    /// un-pinned senders go to the intro queue.
+    ///
+    /// Group messages have [`InboxMessage::group`] set. Those that cannot be
+    /// shown yet are stored and returned by a later call.
+    ///
+    /// A message is not returned again. Whoever calls this has to save it.
     ///
     /// On a successful decrypt the replay cache learns the
     /// `(sender_spk, msg_id)` pair and the prekey it used (if any) is
@@ -254,7 +261,7 @@ impl DmpClient {
                         quarantine,
                         blocked,
                     };
-                    if !self.settle(&manifest, decoded, standing, &mut results)? {
+                    if !self.settle(&manifest, decoded, standing, &groups, &mut results)? {
                         continue;
                     }
                     // Last, because it waits on the network. The message is
@@ -268,6 +275,12 @@ impl DmpClient {
             }
         }
 
+        // Nothing below may wait on the network: what is taken is gone.
+        match self.take_group_messages() {
+            Ok(messages) => results.extend(messages),
+            // They stay stored. What is in `results` does not.
+            Err(e) => tracing::warn!(error = %e, "group messages could not be read"),
+        }
         Ok(results)
     }
 
@@ -329,32 +342,45 @@ impl DmpClient {
     /// Give an opened message its place, and mark it as seen.
     ///
     /// `false` if it has to be looked at again on the next check. It then
-    /// stays unseen and its prekey stays in use.
+    /// stays unseen and its prekey stays in use. `groups` is how they were
+    /// when the check began. Texts for a group are stored, and come out of
+    /// the next [`Self::receive_messages`] that ends.
     pub(crate) fn settle(
         &self,
         manifest: &SlotManifest,
         decoded: Decoded,
         standing: Standing,
+        groups: &[StoredGroup],
         inbox: &mut Vec<InboxMessage>,
     ) -> Result<bool, ClientError> {
         let Decoded { message, group } = decoded;
         // Before the message is marked as seen, so that being cut off in
         // between means doing this again and not losing it.
         if let GroupField::Tag(tag) = &group {
-            let outcome = self.open_group_message(&Arrived {
+            let opened = self.open_group_message(&Arrived {
                 sender_spk: manifest.sender_spk,
                 sender_label: message.sender_label.as_deref(),
                 blocked: standing.blocked,
                 tag,
+                before: groups.iter().find(|g| g.group_id == tag.group_id),
+                copy_id: message.msg_id,
+                sent_at: message.timestamp,
                 body: &message.plaintext,
-            })?;
-            if outcome == Outcome::Later {
-                return Ok(false);
-            }
+            });
+            let done = opened.and_then(|outcome| {
+                if outcome == Outcome::Done {
+                    self.mark_seen(manifest)?;
+                }
+                Ok(outcome == Outcome::Done)
+            });
+            // The other messages of this check are already marked as seen, so
+            // they must reach the caller. This one is looked at again.
+            return Ok(done.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "a group message could not be handled");
+                false
+            }));
         }
-        self.replay_cache
-            .record(&manifest.sender_spk, &manifest.msg_id, Some(manifest.exp))?;
-        self.retire_prekey(manifest.prekey_id);
+        self.mark_seen(manifest)?;
         if group != GroupField::None || standing.blocked {
             return Ok(true);
         }
@@ -382,6 +408,13 @@ impl DmpClient {
             inbox.push(message);
         }
         Ok(true)
+    }
+
+    fn mark_seen(&self, manifest: &SlotManifest) -> Result<(), ClientError> {
+        self.replay_cache
+            .record(&manifest.sender_spk, &manifest.msg_id, Some(manifest.exp))?;
+        self.retire_prekey(manifest.prekey_id);
+        Ok(())
     }
 
     /// Start the short grace period of a prekey that opened a message.
@@ -565,6 +598,7 @@ impl DmpClient {
                 timestamp: outer.header.timestamp,
                 msg_id: outer.header.message_id,
                 sender_label,
+                group: None,
             },
         })
     }

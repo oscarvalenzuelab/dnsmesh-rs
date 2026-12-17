@@ -13,6 +13,18 @@ breaking wire-format changes there will be reflected here.
 
 ## [Unreleased]
 
+### Breaking
+
+- `InboxMessage` has a new field `group`, also in the mobile bindings. It is
+  set for messages that were written to a group. Show those in the group and
+  not as private messages.
+
+### Added
+
+- Group chats with up to 20 people: `create_group`, `send_group_message` and
+  the other group calls of `DmpClient`, and `dnsmesh group` on the command
+  line. Call `sync_groups` after each change and each check for messages.
+
 ### Fixed
 
 - Checking for messages no longer waits on one DNS lookup at a time.

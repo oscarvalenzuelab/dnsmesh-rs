@@ -158,5 +158,6 @@ fn intro_to_message(intro: &PendingIntro) -> Result<InboxMessage, ClientError> {
         // original envelope verification (see receive::receive_messages
         // quarantine path) so promoted intros keep the same label.
         sender_label: intro.sender_username.clone(),
+        group: None,
     })
 }

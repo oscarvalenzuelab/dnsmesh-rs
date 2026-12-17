@@ -6,10 +6,13 @@ use base64::Engine as _;
 use dnsmesh_net::{DnsRecordReader, DnsRecordWriter, InMemoryDnsStore, NetError};
 use parking_lot::Mutex;
 
+use dnsmesh_core::envelope::GroupField;
+use dnsmesh_core::manifest::SlotManifest;
+
 use super::*;
 use crate::addressing::hash12;
 use crate::client::DmpClientConfig;
-use crate::receive::InboxMessage;
+use crate::receive::{Decoded, InboxMessage, Standing};
 
 const ZONE: &str = "mesh.local";
 
@@ -24,6 +27,8 @@ struct Server {
     /// Lookups of names holding this text find nothing.
     hide: Mutex<Option<String>>,
     writes: Mutex<usize>,
+    /// Writes a node still takes, and when that was. It drops the rest.
+    bucket: Mutex<Option<(f64, tokio::time::Instant)>>,
 }
 
 #[async_trait]
@@ -42,6 +47,15 @@ impl DnsRecordWriter for Server {
             .is_some_and(|t| name.contains(t))
         {
             return Err(NetError::InvalidConfig("server is down".to_string()));
+        }
+        if let Some((tokens, since)) = self.bucket.lock().as_mut() {
+            let now = tokio::time::Instant::now();
+            *tokens = (*tokens + (now - *since).as_secs_f64() * 50.0).min(200.0);
+            *since = now;
+            if *tokens < 1.0 {
+                return Err(NetError::InvalidConfig("dropped".to_string()));
+            }
+            *tokens -= 1.0;
         }
         self.log.lock().push((name.to_string(), value.to_string()));
         self.store.publish_txt_record(name, value, ttl).await
@@ -158,12 +172,16 @@ async fn send_raw(
     kind: GroupKind,
     body: &[u8],
 ) {
-    let payload = from.wrap_for_group(id, version, kind, body).unwrap();
+    let payload = from
+        .wrap_for_group(id, version, kind, fresh_id(), body)
+        .unwrap();
     let to = from
         .fetch_identity(&format!("{}@{}", to.username, to.domain))
         .await
         .unwrap();
-    from.publish_group_copy(&to, &payload, &[]).await.unwrap();
+    from.publish_group_copy(&to, &payload, 3600, &[])
+        .await
+        .unwrap();
 }
 
 /// A list as `owner` would send it now.
@@ -917,6 +935,7 @@ async fn nothing_published_gives_the_group_away() {
     let id = ana.create_group("Dinner club", &["bob", "kim"]).unwrap().id;
     ana.sync_groups(&["other.zone"]).await.unwrap();
     settle(&[&ana, &bob, &kim]).await;
+    let sent = say(&bob, &id, "Friday at eight").await;
     bob.leave_group(&id).unwrap();
     settle(&[&ana, &bob, &kim]).await;
 
@@ -940,6 +959,9 @@ async fn nothing_published_gives_the_group_away() {
         &id[..],
         hex::encode(id).as_bytes(),
         URL_SAFE_NO_PAD.encode(id).as_bytes(),
+        &sent.message_id[..],
+        URL_SAFE_NO_PAD.encode(sent.message_id).as_bytes(),
+        b"Friday at eight",
         b"Dinner club",
         b"mesh.local\"",
         b"bob@",
@@ -1342,6 +1364,9 @@ async fn the_newer_of_two_first_lists_wins() {
                 kind: GroupKind::List,
                 message_id: [0; 16],
             },
+            before: None,
+            copy_id: [0; 16],
+            sent_at: 0,
             body,
         };
         // As if bob did not have the group when this one began.
@@ -1475,4 +1500,824 @@ async fn a_contact_cannot_put_us_in_any_number_of_groups() {
     ana.add_group_members(&first, &["bob"]).unwrap();
     settle(&[&ana, &bob]).await;
     assert_eq!(invites(), 2);
+}
+
+async fn say(who: &DmpClient, id: &[u8; 16], text: &str) -> GroupSend {
+    who.send_group_message(id, text.as_bytes(), &GroupSendOptions::default())
+        .await
+        .unwrap()
+}
+
+fn failed(sent: &GroupSend) -> Vec<&str> {
+    let copies = sent.copies.iter();
+    copies
+        .filter(|c| c.error.is_some())
+        .map(|c| c.address.as_str())
+        .collect()
+}
+
+/// What a check for mail shows, as sender and text. Private messages have
+/// no sender here.
+async fn read(who: &DmpClient) -> Vec<(String, String)> {
+    let shown = check(who).await.into_iter().map(|m| {
+        let sender = m.group.map(|g| g.sender).unwrap_or_default();
+        (sender, String::from_utf8(m.plaintext).unwrap())
+    });
+    shown.collect()
+}
+
+fn texts<const N: usize>(expected: [(&str, &str); N]) -> Vec<(String, String)> {
+    let expected = expected.into_iter();
+    expected
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+/// Send a text with any version, as a client with other rules might.
+async fn say_at(from: &DmpClient, to: &DmpClient, id: &[u8; 16], version: u64, text: &str) {
+    send_raw(from, to, id, version, GroupKind::Message, text.as_bytes()).await;
+}
+
+async fn block(who: &DmpClient, whom: &DmpClient) {
+    whom.send_message(&who.username, b"hi").await.unwrap();
+    check(who).await;
+    let intro = who.list_intros().await.unwrap().pop().unwrap();
+    assert!(who.block_intro(intro.intro_id, "").await.unwrap());
+}
+
+/// Let `seconds` pass for the messages that are stored.
+fn age_messages(who: &DmpClient, seconds: u64) {
+    let waiting = who.group_store.waiting_messages().unwrap();
+    for message in &waiting {
+        who.group_store
+            .drop_waiting_messages(&message.group_id)
+            .unwrap();
+    }
+    for mut message in waiting {
+        message.arrived_at -= seconds;
+        who.group_store.keep_message(&message).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn everyone_gets_a_message_once_and_sees_who_wrote_it() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, kim, id) = friends(&server).await;
+    let sent = say(&bob, &id, "Friday at 8?").await;
+    let copies: Vec<_> = sent.copies.iter().map(|c| c.address.as_str()).collect();
+    assert_eq!(copies, ["ana@mesh.local", "kim@mesh.local"]);
+    assert_eq!(failed(&sent), [""; 0]);
+
+    let mut ids = HashSet::new();
+    for friend in [&ana, &kim] {
+        let mut got = check(friend).await;
+        assert_eq!(got.len(), 1);
+        let message = got.pop().unwrap();
+        assert_eq!(message.plaintext, b"Friday at 8?");
+        assert_eq!(message.sender_signing_pk, bob.my_spk());
+        assert!(unix_now().abs_diff(message.timestamp) < 60);
+        ids.insert(message.msg_id);
+        assert_eq!(
+            message.group,
+            Some(GroupMessage {
+                group_id: id,
+                message_id: sent.message_id,
+                sender: "bob@mesh.local".to_string(),
+                key_conflict: false,
+            })
+        );
+        assert_eq!(check(friend).await, []);
+    }
+    assert_eq!(ids.len(), 2, "every copy has its own id");
+    assert_eq!(check(&bob).await, []);
+
+    // Private messages stay apart.
+    bob.send_message("ana", b"psst").await.unwrap();
+    assert_eq!(read(&ana).await, texts([("", "psst")]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_copy_is_named_and_sent_again_alone() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, kim, id) = friends(&server).await;
+    *server.refuse.lock() = Some(format!("mb-{}", hash12(&kim.user_id())));
+    let sent = say(&bob, &id, "Friday?").await;
+    assert_eq!(sent.copies.len(), 2);
+    assert_eq!(failed(&sent), ["kim@mesh.local"]);
+    assert_eq!(read(&ana).await, texts([("bob@mesh.local", "Friday?")]));
+    *server.refuse.lock() = None;
+
+    // Ana is asked for too, as if her copy had only seemed to fail.
+    for to in [
+        vec!["kim@mesh.local".to_string()],
+        vec!["ana@mesh.local".to_string(), "kim@mesh.local".to_string()],
+    ] {
+        let again = bob
+            .send_group_message(
+                &id,
+                b"Friday?",
+                &GroupSendOptions {
+                    retry: Some(GroupRetry {
+                        message_id: sent.message_id,
+                        to: &to,
+                    }),
+                    ..GroupSendOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.message_id, sent.message_id);
+        let copies: Vec<_> = again.copies.iter().map(|c| c.address.clone()).collect();
+        assert_eq!(copies, to);
+        assert_eq!(failed(&again), [""; 0]);
+        let expected = if to.len() == 1 {
+            texts([("bob@mesh.local", "Friday?")])
+        } else {
+            texts([])
+        };
+        assert_eq!(read(&kim).await, expected, "only once");
+    }
+    assert_eq!(read(&ana).await, texts([]), "she has it already");
+    // The same words again are a new message.
+    say(&bob, &id, "Friday?").await;
+    assert_eq!(read(&ana).await, texts([("bob@mesh.local", "Friday?")]));
+}
+
+/// Two messages may carry one id if two people chose it, by accident or not.
+#[tokio::test(start_paused = true)]
+async fn nobody_can_hide_the_message_of_another() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, kim, id) = friends(&server).await;
+    let options = |to| GroupSendOptions {
+        retry: Some(GroupRetry {
+            message_id: [7; 16],
+            to,
+        }),
+        ..GroupSendOptions::default()
+    };
+    let to = ["ana@mesh.local".to_string()];
+    for (who, text) in [(&kim, "noise"), (&bob, "news")] {
+        who.send_group_message(&id, text.as_bytes(), &options(&to))
+            .await
+            .unwrap();
+    }
+    let mut got = read(&ana).await;
+    got.sort();
+    assert_eq!(
+        got,
+        texts([("bob@mesh.local", "news"), ("kim@mesh.local", "noise")])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_wait_for_the_list_that_names_their_sender() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, kim, id) = friends(&server).await;
+    let eve = person("eve", &server).await;
+    pin(&ana, &eve).await;
+    pin(&eve, &ana).await;
+    // Bob does not get the list that has eve on it.
+    ana.add_group_members(&id, &["eve"]).unwrap();
+    *server.refuse.lock() = Some(format!("mb-{}", hash12(&bob.user_id())));
+    assert_eq!(ana.sync_groups(&[]).await.unwrap().len(), 1);
+    *server.refuse.lock() = None;
+    check(&eve).await;
+    say(&eve, &id, "Hi all").await;
+
+    assert_eq!(read(&bob).await, texts([]));
+    assert!(
+        bob.list_intros().await.unwrap().is_empty(),
+        "not shown as a private message of a stranger"
+    );
+    assert!(bob.group_store.get(&id).unwrap().unwrap().ask_due);
+    settle(&[&kim]).await;
+    sync(&bob).await;
+    age(&ana, &id, RETRY_SECONDS);
+    sync(&ana).await;
+    assert_eq!(read(&bob).await, texts([("eve@mesh.local", "Hi all")]));
+    assert_eq!(read(&bob).await, texts([]));
+}
+
+/// The text is found before the first list.
+#[tokio::test(start_paused = true)]
+async fn messages_can_overtake_the_invite() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    let eve = person("eve", &server).await;
+    pin(&eve, &ana).await;
+    say_at(&bob, &eve, &id, 2, "Welcome").await;
+    assert_eq!(read(&eve).await, texts([]));
+    pin(&ana, &eve).await;
+    ana.add_group_members(&id, &["eve"]).unwrap();
+    sync(&ana).await;
+    assert_eq!(read(&eve).await, texts([("bob@mesh.local", "Welcome")]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_from_before_joining_show_on_joining() {
+    for joins in [true, false] {
+        let server = Arc::new(Server::default());
+        let ana = person("ana", &server).await;
+        let bob = person("bob", &server).await;
+        pin(&ana, &bob).await;
+        let id = ana.create_group("Club", &["bob"]).unwrap().id;
+        sync(&ana).await;
+        say(&ana, &id, "Welcome").await;
+        assert_eq!(read(&bob).await, texts([]));
+        assert!(bob.list_intros().await.unwrap().is_empty());
+        if joins {
+            bob.join_group(&id).unwrap();
+            assert_eq!(read(&bob).await, texts([("ana@mesh.local", "Welcome")]));
+            continue;
+        }
+        bob.ignore_group(&id).unwrap();
+        // And one that comes later.
+        say(&ana, &id, "Anyone?").await;
+        assert_eq!(read(&bob).await, texts([]));
+        // Asked again, he has not missed anything he was not there for.
+        ana.remove_group_member(&id, "bob@mesh.local").unwrap();
+        ana.add_group_members(&id, &["bob"]).unwrap();
+        settle(&[&ana, &bob]).await;
+        bob.join_group(&id).unwrap();
+        assert_eq!(read(&bob).await, texts([]));
+        say(&ana, &id, "Hello again").await;
+        assert_eq!(read(&bob).await, texts([("ana@mesh.local", "Hello again")]));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_messages_are_dropped_after_a_day() {
+    for (seconds, shown) in [(HOLD_SECONDS - 100, true), (HOLD_SECONDS + 100, false)] {
+        let server = Arc::new(Server::default());
+        let ana = person("ana", &server).await;
+        let bob = person("bob", &server).await;
+        pin(&ana, &bob).await;
+        let id = ana.create_group("Club", &["bob"]).unwrap().id;
+        sync(&ana).await;
+        say(&ana, &id, "Welcome").await;
+        check(&bob).await;
+        age_messages(&bob, seconds);
+        check(&bob).await;
+        bob.join_group(&id).unwrap();
+        assert_eq!(read(&bob).await.len(), usize::from(shown), "{seconds}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_leaving_or_a_removal_nothing_comes_in() {
+    for leaves in [true, false] {
+        let server = Arc::new(Server::default());
+        let (ana, bob, kim, id) = friends(&server).await;
+        // Not looked at yet when bob leaves.
+        say(&kim, &id, "Missed").await;
+        if leaves {
+            bob.leave_group(&id).unwrap();
+            assert_eq!(read(&bob).await, texts([]));
+            sync(&bob).await;
+        } else {
+            ana.remove_group_member(&id, "bob@mesh.local").unwrap();
+            sync(&ana).await;
+            // This was written while he was in the group.
+            assert_eq!(read(&bob).await, texts([("kim@mesh.local", "Missed")]));
+            assert_eq!(only_group(&bob).state, GroupState::Closed);
+        }
+        say_at(&kim, &bob, &id, 1, "Still there?").await;
+        assert_eq!(read(&bob).await, texts([]));
+        assert!(bob
+            .send_group_message(&id, b"Hi", &GroupSendOptions::default())
+            .await
+            .is_err());
+
+        // He cannot write to the others either, whatever his app does.
+        settle(&[&ana, &bob, &kim]).await;
+        say_at(&bob, &kim, &id, 1, "Boo").await;
+        say_at(&bob, &ana, &id, 1, "Boo").await;
+        say_at(&bob, &ana, &id, 99, "Boo").await;
+        assert_eq!(read(&kim).await, texts([]));
+        assert_eq!(read(&ana).await, texts([]));
+        // Nobody sends him anything.
+        let sent = say(&kim, &id, "Gone").await;
+        assert_eq!(sent.copies.len(), 1);
+    }
+}
+
+/// Bob says goodbye in the chat and leaves. Kim looks much later and finds
+/// both his words and the list without him.
+#[tokio::test(start_paused = true)]
+async fn the_last_words_of_somebody_who_left_are_shown() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, kim, id) = friends(&server).await;
+    say(&bob, &id, "Bye").await;
+    bob.leave_group(&id).unwrap();
+    sync(&bob).await;
+    assert_eq!(read(&ana).await, texts([("bob@mesh.local", "Bye")]));
+    sync(&ana).await;
+    assert_eq!(read(&kim).await, texts([("bob@mesh.local", "Bye")]));
+    assert_eq!(names(&only_group(&kim)), ["ana", "kim"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_of_a_blocked_member_stay_hidden() {
+    for has_contact in [true, false] {
+        let server = Arc::new(Server::default());
+        let ana = person("ana", &server).await;
+        let bob = person("bob", &server).await;
+        let kim = person("kim", &server).await;
+        pin(&ana, &bob).await;
+        pin(&ana, &kim).await;
+        pin(&bob, &kim).await;
+        if has_contact {
+            pin(&kim, &ana).await;
+        }
+        let id = ana.create_group("Club", &["bob", "kim"]).unwrap().id;
+        sync(&ana).await;
+        for friend in [&bob, &kim] {
+            check(friend).await;
+            friend.join_group(&id).unwrap();
+        }
+        settle(&[&ana, &bob, &kim]).await;
+        block(&kim, &bob).await;
+        say(&bob, &id, "Hey").await;
+        say(&ana, &id, "Hello").await;
+        assert_eq!(read(&kim).await, texts([("ana@mesh.local", "Hello")]));
+        assert!(kim.list_intros().await.unwrap().is_empty());
+        assert_eq!(kim.group_store.waiting_messages().unwrap(), []);
+        // Kim still writes to everyone.
+        assert_eq!(say(&kim, &id, "Hi").await.copies.len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn somebody_blocked_while_a_message_waits_is_not_shown() {
+    let server = Arc::new(Server::default());
+    let ana = person("ana", &server).await;
+    let bob = person("bob", &server).await;
+    let kim = person("kim", &server).await;
+    pin(&ana, &bob).await;
+    pin(&ana, &kim).await;
+    pin(&bob, &kim).await;
+    let id = ana.create_group("Club", &["bob", "kim"]).unwrap().id;
+    sync(&ana).await;
+    check(&bob).await;
+    bob.join_group(&id).unwrap();
+    say(&bob, &id, "Hey").await;
+    say(&ana, &id, "Hello").await;
+    // An eve among her contacts makes everybody else a stranger.
+    let eve = person("eve", &server).await;
+    pin(&kim, &eve).await;
+    check(&kim).await;
+    block(&kim, &bob).await;
+    kim.join_group(&id).unwrap();
+    assert_eq!(read(&kim).await, texts([("ana@mesh.local", "Hello")]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_with_other_keys_gets_no_copy_and_is_marked() {
+    let server = Arc::new(Server::default());
+    let (_ana, bob, kim, id) = friends(&server).await;
+    // Bob pins somebody else under kim's address.
+    let mut contact = bob.fetch_identity("kim@mesh.local").await.unwrap();
+    let real = contact.clone();
+    for other in [true, false] {
+        // Either key is enough.
+        contact = real.clone();
+        if other {
+            contact.ed25519_spk = [9; 32];
+        } else {
+            contact.x25519_pk = [9; 32];
+        }
+        bob.remove_contact("kim@mesh.local").await.unwrap();
+        bob.add_contact(contact).await.unwrap();
+        let sent = say(&bob, &id, "Hi").await;
+        assert_eq!(sent.copies.len(), 2);
+        assert_eq!(failed(&sent), ["kim@mesh.local"]);
+        assert_eq!(read(&kim).await, texts([]));
+
+        say(&kim, &id, "Hello").await;
+        let got = check(&bob).await.pop().unwrap();
+        assert!(got.group.unwrap().key_conflict);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nineteen_copies_arrive_at_a_server_with_limits() {
+    let server = Arc::new(Server::default());
+    let ana = person("ana", &server).await;
+    let mut others = Vec::new();
+    for n in 0..19 {
+        let other = person(&format!("user{n}"), &server).await;
+        pin(&ana, &other).await;
+        pin(&other, &ana).await;
+        others.push(other);
+    }
+    let contacts: Vec<String> = others.iter().map(|o| o.username.clone()).collect();
+    let contacts: Vec<&str> = contacts.iter().map(String::as_str).collect();
+    let id = ana.create_group("Crowd", &contacts).unwrap().id;
+    sync(&ana).await;
+    for other in &others {
+        check(other).await;
+    }
+
+    *server.bucket.lock() = Some((50.0, tokio::time::Instant::now()));
+    *server.writes.lock() = 0;
+    server.log.lock().clear();
+    let sent = say(&ana, &id, &"Dinner on Friday? ".repeat(20)).await;
+    assert_eq!(sent.copies.len(), 19);
+    assert_eq!(failed(&sent), [""; 0]);
+    let (writes, kept) = (*server.writes.lock(), server.log.lock().len());
+    assert_eq!(writes, kept, "nothing was dropped");
+    *server.bucket.lock() = None;
+    for other in &others {
+        assert_eq!(read(other).await.len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lifetime_of_a_message_can_be_chosen() {
+    let server = Arc::new(Server::default());
+    let (ana, _bob, _kim, id) = friends(&server).await;
+    for ttl in [299, 85_801] {
+        let options = GroupSendOptions {
+            ttl_seconds: ttl,
+            retry: None,
+        };
+        assert!(ana.send_group_message(&id, b"Hi", &options).await.is_err());
+    }
+    assert_eq!(GroupSendOptions::default().ttl_seconds, 85_800);
+    server.log.lock().clear();
+    let options = GroupSendOptions {
+        ttl_seconds: 300,
+        retry: None,
+    };
+    ana.send_group_message(&id, b"Hi", &options).await.unwrap();
+    let log = server.log.lock().clone();
+    let expiry: Vec<u64> = log
+        .iter()
+        .filter_map(|(_, record)| SlotManifest::parse_and_verify(record))
+        .map(|(manifest, _)| manifest.exp - manifest.ts)
+        .collect();
+    assert_eq!(expiry, [300, 300]);
+}
+
+/// The last of six copies is still waiting for its turn.
+#[tokio::test(start_paused = true)]
+async fn a_queued_copy_is_not_sent_after_a_removal() {
+    let server = Arc::new(Server::default());
+    let ana = person("ana", &server).await;
+    let mut others = Vec::new();
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        let other = person(name, &server).await;
+        pin(&ana, &other).await;
+        others.push(other);
+    }
+    let id = ana
+        .create_group("Crowd", &["a", "b", "c", "d", "e", "f"])
+        .unwrap()
+        .id;
+    sync(&ana).await;
+    for other in &others {
+        check(other).await;
+        other.join_group(&id).unwrap();
+    }
+    server.log.lock().clear();
+    let (sent, ()) = tokio::join!(say(&ana, &id, "Hi"), async {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        ana.remove_group_member(&id, "f@mesh.local").unwrap();
+    });
+    assert_eq!(sent.copies.len(), 5);
+    assert_eq!(failed(&sent), [""; 0]);
+    let manifests = server
+        .log
+        .lock()
+        .iter()
+        .filter(|(_, r)| SlotManifest::parse_and_verify(r).is_some())
+        .count();
+    assert_eq!(manifests, 5);
+}
+
+/// Somebody is taken off, or we leave, while the copies go out one after the
+/// other.
+#[tokio::test(start_paused = true)]
+async fn a_removal_during_a_send_stops_that_copy() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, kim, id) = friends(&server).await;
+    let payload = ana
+        .wrap_for_group(&id, 1, GroupKind::Message, fresh_id(), b"Hi")
+        .unwrap();
+    let [to_bob, to_kim] = [bob.my_spk(), kim.my_spk()];
+    assert!(ana.send_copy(&id, &to_kim, &payload, 300).await.unwrap());
+    assert_eq!(read(&kim).await.len(), 1);
+    ana.remove_group_member(&id, "kim@mesh.local").unwrap();
+    let writes = *server.writes.lock();
+    assert!(!ana.send_copy(&id, &to_kim, &payload, 300).await.unwrap());
+    ana.close_group(&id).unwrap();
+    let error = ana.send_copy(&id, &to_bob, &payload, 300).await;
+    assert!(error.unwrap_err().to_string().contains("not in that group"));
+    assert_eq!(*server.writes.lock(), writes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_tells_the_owner_which_list_its_sender_has() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    let row = || ana.group_store.get(&id).unwrap().unwrap().members[1].clone();
+    ana.rename_group(&id, "Lunch").unwrap();
+    *server.refuse.lock() = Some(format!("mb-{}", hash12(&bob.user_id())));
+    assert_eq!(ana.sync_groups(&[]).await.unwrap().len(), 1);
+    *server.refuse.lock() = None;
+    ana.group_store
+        .update(&id, |g| {
+            find_mut(g, &bob.my_spk()).unwrap().notice_due = false;
+        })
+        .unwrap();
+
+    say(&bob, &id, "Hi").await;
+    check(&ana).await;
+    assert!(!row().notice_due, "may just have crossed");
+    age(&ana, &id, REMIND_SECONDS);
+    say(&bob, &id, "Hi").await;
+    check(&ana).await;
+    assert!(row().notice_due);
+    sync(&ana).await;
+    check(&bob).await;
+    assert_eq!(only_group(&bob).name, "Lunch");
+    // His next message is as good as an answer.
+    assert_eq!(row().acked_version, 1);
+    say(&bob, &id, "Nice name").await;
+    check(&ana).await;
+    assert_eq!(row().acked_version, 2);
+}
+
+/// A sender can put any time in a message, also one no database can store.
+#[tokio::test(start_paused = true)]
+async fn a_message_from_the_far_future_does_not_stop_the_mail() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    let group = ana.group_store.get(&id).unwrap().unwrap();
+    let tag = GroupTag {
+        group_id: id,
+        kind: GroupKind::Message,
+        version: 1,
+        message_id: [1; 16],
+    };
+    let mail = Arrived {
+        sender_spk: bob.my_spk(),
+        sender_label: None,
+        blocked: false,
+        tag: &tag,
+        before: Some(&group),
+        copy_id: [2; 16],
+        sent_at: u64::MAX,
+        body: b"Hi",
+    };
+    assert_eq!(ana.open_group_message(&mail).unwrap(), Outcome::Done);
+    bob.send_message("ana", b"psst").await.unwrap();
+    let expected = texts([("", "psst"), ("bob@mesh.local", "Hi")]);
+    assert_eq!(read(&ana).await, expected);
+}
+
+/// And it is no error for the rest of the check, whose messages are already
+/// marked as seen.
+#[tokio::test(start_paused = true)]
+async fn a_group_message_that_cannot_be_stored_is_looked_at_again() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    server.log.lock().clear();
+    say(&bob, &id, "Hi").await;
+    let manifest = server
+        .log
+        .lock()
+        .iter()
+        .find_map(|(_, record)| SlotManifest::parse_and_verify(record))
+        .unwrap()
+        .0;
+    let decoded = |version| Decoded {
+        message: InboxMessage {
+            sender_signing_pk: bob.my_spk(),
+            plaintext: b"Hi".to_vec(),
+            timestamp: 0,
+            msg_id: manifest.msg_id,
+            sender_label: None,
+            group: None,
+        },
+        group: GroupField::Tag(GroupTag {
+            group_id: id,
+            kind: GroupKind::Message,
+            version,
+            message_id: [1; 16],
+        }),
+    };
+    let standing = Standing {
+        quarantine: false,
+        blocked: false,
+    };
+    let seen = || {
+        ana.replay_cache
+            .has_seen(&manifest.sender_spk, &manifest.msg_id)
+            .unwrap()
+    };
+    // The database has no room for a number this big.
+    for (version, done) in [(u64::MAX, false), (1, true)] {
+        let mut inbox = Vec::new();
+        let settled = ana.settle(&manifest, decoded(version), standing, &[], &mut inbox);
+        assert_eq!(settled.unwrap(), done);
+        assert_eq!(seen(), done);
+        assert_eq!(inbox, []);
+    }
+}
+
+/// Kim knows that bob left, and the owner's list does not say so yet.
+#[tokio::test(start_paused = true)]
+async fn somebody_who_left_cannot_go_on_writing() {
+    let server = Arc::new(Server::default());
+    let (_ana, bob, kim, id) = friends(&server).await;
+    bob.leave_group(&id).unwrap();
+    sync(&bob).await;
+    assert_eq!(read(&kim).await, texts([]));
+    assert!(only_group(&kim).members[1].has_left);
+    assert_eq!(say(&kim, &id, "Bye").await.copies.len(), 1, "only to ana");
+    say_at(&bob, &kim, &id, 1, "One more thing").await;
+    assert_eq!(read(&kim).await, texts([]));
+}
+
+/// Bob is off the list, and ana does not know yet whether he heard it.
+#[tokio::test(start_paused = true)]
+async fn a_removed_person_cannot_write_to_the_owner() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    ana.remove_group_member(&id, "bob@mesh.local").unwrap();
+    sync(&ana).await;
+    say(&bob, &id, "Why?").await;
+    assert_eq!(read(&ana).await, texts([]));
+    let group = ana.group_store.get(&id).unwrap().unwrap();
+    assert!(find(&group, &bob.my_spk()).unwrap().removed);
+}
+
+/// The user leaves while a check for mail runs.
+#[tokio::test(start_paused = true)]
+async fn leaving_during_a_check_hides_what_it_found() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    let before = bob.group_store.get(&id).unwrap().unwrap();
+    bob.leave_group(&id).unwrap();
+    let tag = GroupTag {
+        group_id: id,
+        kind: GroupKind::Message,
+        version: 1,
+        message_id: [1; 16],
+    };
+    bob.open_group_message(&Arrived {
+        sender_spk: ana.my_spk(),
+        sender_label: None,
+        blocked: false,
+        tag: &tag,
+        before: Some(&before),
+        copy_id: [2; 16],
+        sent_at: 0,
+        body: b"Hi",
+    })
+    .unwrap();
+    assert_eq!(bob.group_store.waiting_messages().unwrap().len(), 1);
+    assert_eq!(read(&bob).await, texts([]));
+    assert_eq!(bob.group_store.waiting_messages().unwrap(), []);
+}
+
+/// Eve knows the id of the group and writes before she is let in.
+#[tokio::test(start_paused = true)]
+async fn a_text_that_was_turned_down_does_not_show_later() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    let eve = person("eve", &server).await;
+    pin(&ana, &eve).await;
+    pin(&bob, &eve).await;
+    say_at(&eve, &bob, &id, 2, "Let me in").await;
+    assert_eq!(read(&bob).await, texts([]));
+    let waiting = || bob.group_store.waiting_messages().unwrap().len();
+    assert_eq!(waiting(), 1, "there may be a list 2 with her on it");
+    ana.rename_group(&id, "Lunch").unwrap();
+    sync(&ana).await;
+    assert_eq!(read(&bob).await, texts([]));
+    assert_eq!(waiting(), 0);
+    ana.add_group_members(&id, &["eve"]).unwrap();
+    sync(&ana).await;
+    assert_eq!(read(&bob).await, texts([]));
+    assert_eq!(names(&only_group(&bob)), ["ana", "bob", "kim", "eve"]);
+}
+
+/// The same, when bob finds her text and the list with her on it together.
+#[tokio::test(start_paused = true)]
+async fn a_text_from_before_its_sender_was_added_does_not_show() {
+    for (version, shown) in [(2, 0), (3, 1)] {
+        let server = Arc::new(Server::default());
+        let (ana, bob, _kim, id) = friends(&server).await;
+        let eve = person("eve", &server).await;
+        pin(&ana, &eve).await;
+        pin(&bob, &eve).await;
+        ana.rename_group(&id, "Lunch").unwrap();
+        ana.add_group_members(&id, &["eve"]).unwrap();
+        say_at(&eve, &bob, &id, version, "Let me in").await;
+        assert_eq!(read(&bob).await.len(), 0);
+        sync(&ana).await;
+        assert_eq!(read(&bob).await.len(), shown, "{version}");
+    }
+}
+
+/// Bob finds eve's text while she is on the list, and the list without her
+/// later in the same check.
+#[tokio::test(start_paused = true)]
+async fn a_short_stay_is_enough_to_be_heard() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    let eve = person("eve", &server).await;
+    pin(&ana, &eve).await;
+    let before = bob.group_store.get(&id).unwrap().unwrap();
+    ana.add_group_members(&id, &["eve"]).unwrap();
+    sync(&ana).await;
+    assert_eq!(read(&bob).await, texts([]));
+    let tag = GroupTag {
+        group_id: id,
+        kind: GroupKind::Message,
+        version: 2,
+        message_id: [1; 16],
+    };
+    bob.open_group_message(&Arrived {
+        sender_spk: eve.my_spk(),
+        sender_label: None,
+        blocked: false,
+        tag: &tag,
+        before: Some(&before),
+        copy_id: [2; 16],
+        sent_at: 0,
+        body: b"Hi",
+    })
+    .unwrap();
+    ana.remove_group_member(&id, "eve@mesh.local").unwrap();
+    sync(&ana).await;
+    assert_eq!(read(&bob).await, texts([("eve@mesh.local", "Hi")]));
+}
+
+/// Strangers can make up groups we never hear of.
+#[tokio::test(start_paused = true)]
+async fn waiting_messages_of_strangers_are_limited() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    let arrive = |group_id: [u8; 16], spk: [u8; 32], n: usize| {
+        let mut message_id = [0; 16];
+        message_id[..8].copy_from_slice(&n.to_be_bytes());
+        let tag = GroupTag {
+            group_id,
+            kind: GroupKind::Message,
+            version: 9,
+            message_id,
+        };
+        ana.open_group_message(&Arrived {
+            sender_spk: spk,
+            sender_label: None,
+            blocked: false,
+            tag: &tag,
+            before: None,
+            copy_id: [2; 16],
+            sent_at: 0,
+            body: b"Hi",
+        })
+        .unwrap();
+    };
+    let count = |group: Option<&[u8; 16]>| ana.group_store.count_waiting_messages(group).unwrap();
+    // They cannot get around it with many groups.
+    for n in 0..=MAX_HELD_MESSAGES {
+        arrive([if n % 2 == 0 { 5 } else { 6 }; 16], [8; 32], n);
+    }
+    assert_eq!(count(None), MAX_HELD_MESSAGES);
+    arrive([5; 16], bob.my_spk(), 0);
+    assert_eq!(count(None), MAX_HELD_MESSAGES + 1);
+    // A group we are in has room of its own, and not without end.
+    for n in 0..=MAX_HELD_MESSAGES {
+        arrive(id, [8; 32], n);
+    }
+    assert_eq!(count(Some(&id)), MAX_HELD_MESSAGES);
+}
+
+/// Nobody answers a goodbye, so it is said to the owner on several days.
+#[tokio::test(start_paused = true)]
+async fn the_owner_hears_a_goodbye_for_a_week() {
+    let server = Arc::new(Server::default());
+    let (_ana, bob, _kim, id) = friends(&server).await;
+    bob.leave_group(&id).unwrap();
+    sync(&bob).await;
+    let due = || -> Vec<(GroupKind, String)> {
+        let errands = bob.group_errands(unix_now()).unwrap();
+        errands.into_iter().map(|e| (e.kind, e.address)).collect()
+    };
+    let mut days = 0;
+    for _ in 0..10 {
+        assert_eq!(due(), []);
+        age(&bob, &id, DAY);
+        if due().is_empty() {
+            continue;
+        }
+        assert_eq!(due(), [(GroupKind::Leave, "ana@mesh.local".to_string())]);
+        sync(&bob).await;
+        days += 1;
+    }
+    assert_eq!(days, 6);
 }

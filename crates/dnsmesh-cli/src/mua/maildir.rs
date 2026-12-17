@@ -56,7 +56,8 @@ pub fn build_envelope(msg: &InboxMessage, sender_address: Option<&str>) -> Vec<u
     let short_id = &msg_id_hex[..msg_id_hex.len().min(12)];
     let short_sender = &sender_hex[..sender_hex.len().min(12)];
 
-    // Resolved real address from the contact store, if available.
+    // Resolved real address from the contact store or the group's member
+    // list, if available.
     // Otherwise the synthetic placeholder. Either form is RFC 5322-
     // legal and parses through mail-parser cleanly on the loop-back
     // path (`dnsmesh send -t` reading mutt's reply stdin).
@@ -65,7 +66,12 @@ pub fn build_envelope(msg: &InboxMessage, sender_address: Option<&str>) -> Vec<u
     let subject_label = sender_address
         .and_then(|a| a.split('@').next())
         .unwrap_or(short_sender);
-    let subject = format!("[DMP] {subject_label} {short_id}");
+    let kind = if msg.group.is_some() {
+        "DMP group"
+    } else {
+        "DMP"
+    };
+    let subject = format!("[{kind}] {subject_label} {short_id}");
 
     let mut out = String::new();
     let _ = writeln!(out, "From: {from_addr}");
@@ -77,6 +83,13 @@ pub fn build_envelope(msg: &InboxMessage, sender_address: Option<&str>) -> Vec<u
     let _ = writeln!(out, "X-DMP-Sender-SPK: {sender_hex}");
     let _ = writeln!(out, "X-DMP-Sender-Address: {from_addr}");
     let _ = writeln!(out, "X-DMP-Msg-Id: {msg_id_hex}");
+    if let Some(group) = &msg.group {
+        let _ = writeln!(out, "X-DMP-Group: {}", hex::encode(group.group_id));
+        if group.key_conflict {
+            // Not in From: they may be somebody else than that contact.
+            let _ = writeln!(out, "X-DMP-Key-Conflict: {}", group.sender);
+        }
+    }
     let _ = writeln!(out, "X-DMP-Timestamp: {}", msg.timestamp);
     let _ = writeln!(out, "MIME-Version: 1.0");
 
@@ -122,7 +135,28 @@ mod tests {
             timestamp: 1_700_000_000,
             msg_id: [0xCD; 16],
             sender_label: None,
+            group: None,
         }
+    }
+
+    #[test]
+    fn a_group_message_says_so() {
+        let mut message = sample_message(b"hello");
+        let private = build_envelope(&message, None);
+        assert!(!String::from_utf8(private).unwrap().contains("roup"));
+        message.group = Some(dnsmesh_client::GroupMessage {
+            group_id: [0x1F; 16],
+            message_id: [1; 16],
+            sender: "bob@mesh.local".to_string(),
+            key_conflict: false,
+        });
+        let text = String::from_utf8(build_envelope(&message, Some("bob@mesh.local"))).unwrap();
+        assert!(text.contains("Subject: [DMP group] bob "));
+        assert!(text.contains(&format!("X-DMP-Group: {}\n", "1f".repeat(16))));
+        assert!(!text.contains("Conflict"));
+        message.group.as_mut().unwrap().key_conflict = true;
+        let text = String::from_utf8(build_envelope(&message, None)).unwrap();
+        assert!(text.contains("X-DMP-Key-Conflict: bob@mesh.local\n"));
     }
 
     #[test]

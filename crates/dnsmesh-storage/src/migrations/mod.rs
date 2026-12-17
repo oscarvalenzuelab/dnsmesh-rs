@@ -64,7 +64,7 @@ mod tests {
     }
 
     #[test]
-    fn v6_adds_empty_group_tables_to_an_existing_database() {
+    fn v6_and_v7_add_empty_group_tables_to_an_existing_database() {
         let mut conn = Connection::open_in_memory().unwrap();
         super::runner()
             .set_target(Target::Version(5))
@@ -79,7 +79,7 @@ mod tests {
         let counts: (i64, i64, i64) = conn
             .query_row(
                 "SELECT (SELECT count(*) FROM contacts), (SELECT count(*) FROM groups), \
-                 (SELECT count(*) FROM group_members)",
+                 (SELECT count(*) FROM group_members) + (SELECT count(*) FROM group_messages)",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
