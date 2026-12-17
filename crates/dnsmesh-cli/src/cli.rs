@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
-use dnsmesh_client::addressing::DEFAULT_TTL_SECONDS;
+use dnsmesh_client::addressing::{DEFAULT_TTL_SECONDS, MAX_MESSAGE_TTL_SECONDS};
 
 /// `dnsmesh` — DMP command-line interface.
 #[derive(Debug, Parser)]
@@ -70,6 +70,10 @@ pub enum Command {
 
     /// Poll mailbox slots and emit decrypted messages (Maildir delivery with `--maildir`).
     Recv(RecvArgs),
+
+    /// Group chats with up to 20 people.
+    #[command(subcommand)]
+    Group(GroupCmd),
 
     /// Light diagnostics over config / database / DNS reachability.
     Doctor,
@@ -310,6 +314,86 @@ pub enum IntroCmd {
         #[arg(long, value_name = "TEXT", default_value = "")]
         note: String,
     },
+}
+
+/// `<GROUP>` is a group's name, or the start of its id if two have one name.
+#[derive(Debug, Subcommand)]
+pub enum GroupCmd {
+    /// Make a group and invite pinned contacts.
+    Create {
+        /// Name everyone sees.
+        name: String,
+        /// Pinned contacts as `user@host`.
+        #[arg(required = true)]
+        contacts: Vec<String>,
+        #[command(flatten)]
+        via: GroupVia,
+    },
+
+    /// Show every group and open invite.
+    List,
+
+    /// Show who is in a group.
+    Show { group: String },
+
+    /// Invite more pinned contacts to a group you made.
+    Add {
+        group: String,
+        /// Pinned contacts as `user@host`.
+        #[arg(required = true)]
+        contacts: Vec<String>,
+        #[command(flatten)]
+        via: GroupVia,
+    },
+
+    /// Take somebody out of a group you made. They keep what they have.
+    Remove {
+        group: String,
+        /// Address from `dnsmesh group show`.
+        address: String,
+    },
+
+    /// Give a group you made another name.
+    Rename { group: String, name: String },
+
+    /// End a group you made, for everyone.
+    Close { group: String },
+
+    /// Accept an invite.
+    Join { group: String },
+
+    /// Turn an invite down. Nobody is told.
+    Ignore { group: String },
+
+    /// Leave a group somebody else made.
+    Leave { group: String },
+
+    /// Write to everyone in a group.
+    Send {
+        group: String,
+        /// The text. Read from stdin without this.
+        #[arg(long, value_name = "TEXT")]
+        message: Option<String>,
+        /// How long the message waits for each person, in seconds
+        /// (300 to 85800).
+        #[arg(long, value_name = "SECONDS", default_value_t = MAX_MESSAGE_TTL_SECONDS)]
+        ttl: u64,
+        /// Send a message again, with the id an earlier `send` printed.
+        /// Needs `--to`.
+        #[arg(long, value_name = "MESSAGE_ID", requires = "to")]
+        retry: Option<String>,
+        /// Who to send it to again. Repeatable.
+        #[arg(long, value_name = "ADDRESS", requires = "retry")]
+        to: Vec<String>,
+    },
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct GroupVia {
+    /// Also publish a claim for the invite at this provider zone, for
+    /// people who do not have you as a contact. Repeatable.
+    #[arg(long = "claim-via", value_name = "PROVIDER_ZONE")]
+    pub claim_via: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]

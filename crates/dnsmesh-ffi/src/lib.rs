@@ -191,6 +191,23 @@ pub struct InboxMessage {
     /// render this when present and fall back to `sender_signing_pk`
     /// hex when absent.
     pub sender_label: Option<String>,
+    /// Set if this was written to a group and is not a private message.
+    pub group: Option<GroupMessage>,
+}
+
+/// Which group a message belongs to. Mirrors
+/// [`dnsmesh_client::GroupMessage`].
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct GroupMessage {
+    /// 16-byte group id.
+    pub group_id: Vec<u8>,
+    /// 16-byte id, the same for everyone who got this message.
+    pub message_id: Vec<u8>,
+    /// Address of the person who wrote it, from the member list.
+    pub sender: String,
+    /// That address is a contact with other keys, so this may be somebody
+    /// else.
+    pub key_conflict: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +738,12 @@ fn inbox_to_ffi(m: InnerInbox) -> InboxMessage {
         timestamp: m.timestamp,
         msg_id: m.msg_id.to_vec(),
         sender_label: m.sender_label,
+        group: m.group.map(|g| GroupMessage {
+            group_id: g.group_id.to_vec(),
+            message_id: g.message_id.to_vec(),
+            sender: g.sender,
+            key_conflict: g.key_conflict,
+        }),
     }
 }
 

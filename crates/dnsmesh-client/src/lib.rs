@@ -25,7 +25,10 @@ pub use claim::{ClaimFailure, ClaimSend, SendOptions};
 pub use client::{DmpClient, DmpClientConfig};
 pub use contacts::Contact;
 pub use error::ClientError;
-pub use groups::{Group, GroupFailure, GroupMember};
+pub use groups::{
+    Group, GroupCopy, GroupFailure, GroupMember, GroupMessage, GroupRetry, GroupSend,
+    GroupSendOptions,
+};
 pub use intro::DeliveredIntro;
 pub use receive::InboxMessage;
 pub use rotate::{

@@ -1,4 +1,5 @@
-//! Groups, their members, and who still has to hear about a change.
+//! Groups, their members, who still has to hear about a change, and the
+//! messages that arrived.
 //!
 //! The rules of group chats live in the client crate. This store only keeps
 //! the rows, and lets one change read and write a whole group in a single
@@ -89,6 +90,25 @@ pub struct StoredMember {
     pub last_try_at: u64,
 }
 
+/// A group message that arrived and was not handed out yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMessage {
+    pub group_id: [u8; 16],
+    pub sender_spk: [u8; 32],
+    /// The same in every copy of one message.
+    pub message_id: [u8; 16],
+    /// Version of the member list the sender had.
+    pub version: u64,
+    /// Id of the copy that arrived.
+    pub copy_id: [u8; 16],
+    /// By the sender's clock, Unix seconds.
+    pub sent_at: u64,
+    pub arrived_at: u64,
+    /// Address of the sender, if they were in the group when it came.
+    pub sender: Option<String>,
+    pub body: Vec<u8>,
+}
+
 /// Sqlite-backed group store.
 pub struct GroupStore {
     conn: Mutex<Connection>,
@@ -174,6 +194,104 @@ impl GroupStore {
             tx.commit()?;
         }
         Ok(Some(answer))
+    }
+
+    /// Keep a message until [`Self::take_messages`]. Does nothing if another
+    /// copy of it came before, also if that one was handed out already.
+    pub fn keep_message(&self, message: &StoredMessage) -> Result<(), StorageError> {
+        self.conn.lock().execute(
+            "INSERT INTO group_messages (group_id, sender_spk, message_id, version, copy_id, \
+             sent_at, arrived_at, sender, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT DO NOTHING",
+            params![
+                message.group_id,
+                message.sender_spk,
+                message.message_id,
+                message.version,
+                message.copy_id,
+                message.sent_at,
+                message.arrived_at,
+                message.sender,
+                message.body,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Messages that were not handed out, in the order they came.
+    pub fn waiting_messages(&self) -> Result<Vec<StoredMessage>, StorageError> {
+        let conn = self.conn.lock();
+        let found = conn
+            .prepare(
+                "SELECT group_id, sender_spk, message_id, version, copy_id, sent_at, \
+                 arrived_at, sender, body FROM group_messages WHERE body IS NOT NULL ORDER BY rowid",
+            )?
+            .query_map([], |row| {
+                Ok(StoredMessage {
+                    group_id: row.get(0)?,
+                    sender_spk: row.get(1)?,
+                    message_id: row.get(2)?,
+                    version: row.get(3)?,
+                    copy_id: row.get(4)?,
+                    sent_at: row.get(5)?,
+                    arrived_at: row.get(6)?,
+                    sender: row.get(7)?,
+                    body: row.get(8)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(found)
+    }
+
+    pub fn count_waiting_messages(&self) -> Result<usize, StorageError> {
+        Ok(self.conn.lock().query_row(
+            "SELECT count(*) FROM group_messages WHERE body IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Mark `messages` as handed out and drop their text. Says for each one
+    /// whether it is the caller's: another check may have taken it first.
+    ///
+    /// Then forgets messages that still wait and arrived before
+    /// `waiting_since`, and handed out ones from before `taken_since`.
+    pub fn take_messages<'a>(
+        &self,
+        messages: impl IntoIterator<Item = &'a StoredMessage>,
+        waiting_since: u64,
+        taken_since: u64,
+    ) -> Result<Vec<bool>, StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let taken = messages
+            .into_iter()
+            .map(|m| {
+                let changed = tx.execute(
+                    "UPDATE group_messages SET body = NULL WHERE group_id = ?1 \
+                     AND sender_spk = ?2 AND message_id = ?3 AND body IS NOT NULL",
+                    params![m.group_id, m.sender_spk, m.message_id],
+                )?;
+                Ok(changed == 1)
+            })
+            .collect::<Result<_, StorageError>>()?;
+        tx.execute(
+            "DELETE FROM group_messages \
+             WHERE arrived_at < CASE WHEN body IS NULL THEN ?2 ELSE ?1 END",
+            params![waiting_since, taken_since],
+        )?;
+        tx.commit()?;
+        Ok(taken)
+    }
+
+    /// Delete what a group still has waiting.
+    pub fn drop_waiting_messages(&self, group_id: &[u8; 16]) -> Result<(), StorageError> {
+        self.conn.lock().execute(
+            "DELETE FROM group_messages WHERE group_id = ?1 AND body IS NOT NULL",
+            params![group_id],
+        )?;
+        Ok(())
     }
 }
 
@@ -404,5 +522,88 @@ mod tests {
         });
         assert!(failed.is_err());
         assert_eq!(store.get(&[1; 16]).unwrap(), Some(group(1)));
+    }
+
+    fn message(n: u8, arrived_at: u64) -> StoredMessage {
+        StoredMessage {
+            group_id: [1; 16],
+            sender_spk: [n; 32],
+            message_id: [n + 1; 16],
+            version: u64::from(n) + 2,
+            copy_id: [n + 3; 16],
+            sent_at: u64::from(n) + 4,
+            arrived_at,
+            sender: (n == 5).then(|| "ana@node.example".to_string()),
+            // Empty is a text too, and not the same as taken.
+            body: vec![n; usize::from(n % 4)],
+        }
+    }
+
+    #[test]
+    fn a_message_is_handed_out_once() {
+        let store = store();
+        let (a, b) = (message(8, 100), message(5, 90));
+        store.keep_message(&a).unwrap();
+        store.keep_message(&b).unwrap();
+        // Another copy of the first.
+        let mut again = a.clone();
+        again.body = b"changed".to_vec();
+        store.keep_message(&again).unwrap();
+        let waiting = [a.clone(), b.clone()];
+        assert_eq!(store.waiting_messages().unwrap(), waiting);
+        assert_eq!(store.count_waiting_messages().unwrap(), 2);
+
+        assert_eq!(store.take_messages([&a], 0, 0).unwrap(), [true]);
+        assert_eq!(store.waiting_messages().unwrap(), [b]);
+        // Two checks for mail at once both saw it waiting.
+        assert_eq!(store.take_messages(&waiting, 0, 0).unwrap(), [false, true]);
+        store.keep_message(&again).unwrap();
+        assert_eq!(store.waiting_messages().unwrap(), []);
+        assert_eq!(store.count_waiting_messages().unwrap(), 0);
+    }
+
+    #[test]
+    fn the_same_message_id_from_two_people_is_two_messages() {
+        let store = store();
+        let a = message(8, 100);
+        let b = StoredMessage {
+            sender_spk: [9; 32],
+            ..a.clone()
+        };
+        let c = StoredMessage {
+            group_id: [2; 16],
+            ..a.clone()
+        };
+        for m in [&a, &b, &c] {
+            store.keep_message(m).unwrap();
+        }
+        assert_eq!(store.waiting_messages().unwrap(), [a, b.clone(), c.clone()]);
+        store.take_messages([&b], 0, 0).unwrap();
+        store.drop_waiting_messages(&[1; 16]).unwrap();
+        assert_eq!(store.waiting_messages().unwrap(), [c]);
+    }
+
+    #[test]
+    fn waiting_and_taken_messages_expire_apart() {
+        let store = store();
+        let remembered = |m: &StoredMessage| {
+            let before = store.count_waiting_messages().unwrap();
+            store.keep_message(m).unwrap();
+            store.count_waiting_messages().unwrap() == before
+        };
+        let (a, b, c, d) = (
+            message(1, 99),
+            message(2, 100),
+            message(3, 49),
+            message(4, 50),
+        );
+        for m in [&a, &b, &c, &d] {
+            store.keep_message(m).unwrap();
+        }
+        store.take_messages([&c, &d], 100, 50).unwrap();
+        assert_eq!(store.waiting_messages().unwrap(), [b]);
+        assert!(remembered(&d));
+        assert!(!remembered(&c));
+        assert!(!remembered(&a));
     }
 }

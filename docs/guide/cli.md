@@ -239,6 +239,44 @@ dnsmesh recv --maildir ~/Mail/dmp --watch --interval 30
 | `--watch` | Poll on an interval instead of running once. Default interval: 60 seconds. |
 | `--interval <seconds>` | Poll cadence in `--watch` mode. |
 
+Messages to a group come with the group's name in front. New invites are
+shown too, and answers that groups wait for are sent.
+
+## `group`
+
+Chat with up to 20 people, you included. Everyone gets an encrypted copy of
+their own, and servers do not learn who is in a group.
+
+```sh
+dnsmesh group create "Dinner club" ana@mesh.one bob@mesh.two
+dnsmesh group list
+dnsmesh group show "Dinner club"
+dnsmesh group send "Dinner club" --message "Friday at 8?"
+dnsmesh group add "Dinner club" kim@mesh.one
+dnsmesh group remove "Dinner club" kim@mesh.one
+dnsmesh group rename "Dinner club" "Lunch club"
+dnsmesh group close "Lunch club"
+
+dnsmesh group join "Dinner club"      # or: ignore
+dnsmesh group leave "Dinner club"
+```
+
+Only the person who made a group can add, remove, rename or close. The
+people they add must be pinned contacts. An invite from a contact is
+accepted at once, and one from anybody else waits for `join` or `ignore`.
+
+Instead of the name you can give the start of the id that `group list`
+shows.
+
+| Flag | Purpose |
+|---|---|
+| `--message <text>` | `send`: the text. Read from stdin without it. |
+| `--ttl <seconds>` | `send`: how long the message waits for each person, 300 to 85800. Default: 85800 (about a day). |
+| `--retry <id> --to <addr>` | `send`: send the same text again to people who did not get it. A failed `send` prints the whole command. Whoever has it already sees nothing new. |
+| `--claim-via <zone>` | `create`, `add`: also tell this provider zone about the invite, for people on another server who do not have you as a contact. |
+
+Somebody who is removed gets nothing new and keeps what they have.
+
 ## `doctor`
 
 Light diagnostics. Reports identity state, publisher reachability,

@@ -45,7 +45,7 @@ use crate::addressing::{chunk_domain, msg_key, slot_domain, SLOT_COUNT};
 use crate::client::DmpClient;
 use crate::contacts::Contact;
 use crate::error::ClientError;
-use crate::groups::{Arrived, Outcome};
+use crate::groups::{Arrived, GroupMessage, Outcome};
 
 /// Wire prefix for a chunk TXT record. Matches `send::chunk_txt_record`
 /// (and Python `DMPDNSRecord(record_type="chunk").to_txt_record()` minus
@@ -76,6 +76,9 @@ pub struct InboxMessage {
     /// when no envelope was present, the claim failed canonicalization,
     /// DNS lookup failed, or the resolved record's SPK did not match.
     pub sender_label: Option<String>,
+    /// Set if this was written to a group. It is then not a private message,
+    /// and the sender's address is in here.
+    pub group: Option<GroupMessage>,
 }
 
 /// A message [`DmpClient::fetch_and_decrypt`] opened.
@@ -254,7 +257,7 @@ impl DmpClient {
                         quarantine,
                         blocked,
                     };
-                    if !self.settle(&manifest, decoded, standing, &mut results)? {
+                    if !self.settle(&manifest, decoded, standing, &groups, &mut results)? {
                         continue;
                     }
                     // Last, because it waits on the network. The message is
@@ -268,6 +271,12 @@ impl DmpClient {
             }
         }
 
+        // Nothing below may wait on the network: what is taken is gone.
+        match self.take_group_messages() {
+            Ok(messages) => results.extend(messages),
+            // They stay stored. What is in `results` does not.
+            Err(e) => tracing::warn!(error = %e, "group messages could not be read"),
+        }
         Ok(results)
     }
 
@@ -329,12 +338,15 @@ impl DmpClient {
     /// Give an opened message its place, and mark it as seen.
     ///
     /// `false` if it has to be looked at again on the next check. It then
-    /// stays unseen and its prekey stays in use.
+    /// stays unseen and its prekey stays in use. `groups` is how they were
+    /// when the check began. Texts for a group are stored, and come out of
+    /// the next [`Self::receive_messages`] that ends.
     pub(crate) fn settle(
         &self,
         manifest: &SlotManifest,
         decoded: Decoded,
         standing: Standing,
+        groups: &[StoredGroup],
         inbox: &mut Vec<InboxMessage>,
     ) -> Result<bool, ClientError> {
         let Decoded { message, group } = decoded;
@@ -346,6 +358,9 @@ impl DmpClient {
                 sender_label: message.sender_label.as_deref(),
                 blocked: standing.blocked,
                 tag,
+                before: groups.iter().find(|g| g.group_id == tag.group_id),
+                copy_id: message.msg_id,
+                sent_at: message.timestamp,
                 body: &message.plaintext,
             })?;
             if outcome == Outcome::Later {
@@ -565,6 +580,7 @@ impl DmpClient {
                 timestamp: outer.header.timestamp,
                 msg_id: outer.header.message_id,
                 sender_label,
+                group: None,
             },
         })
     }

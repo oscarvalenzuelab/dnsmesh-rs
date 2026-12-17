@@ -10,6 +10,7 @@ use crate::cli::{Args, Command};
 
 pub mod contacts;
 pub mod doctor;
+pub mod group;
 pub mod identity;
 pub mod init;
 pub mod intro;
@@ -40,6 +41,9 @@ pub async fn dispatch(args: Args) -> Result<()> {
         }
         Command::Recv(a) => {
             recv::run(a, config_override.as_deref(), passphrase_env.as_deref()).await
+        }
+        Command::Group(c) => {
+            group::run(c, config_override.as_deref(), passphrase_env.as_deref()).await
         }
         Command::Doctor => doctor::run(config_override.as_deref(), passphrase_env.as_deref()).await,
         Command::Purge(a) => {

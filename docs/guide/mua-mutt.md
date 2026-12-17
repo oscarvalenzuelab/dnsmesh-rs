@@ -213,6 +213,7 @@ inside mutt without extra work:
 | `X-DMP-Sender-SPK` | Hex of the sender's signing-public-key fingerprint. |
 | `X-DMP-Sender-Address` | Pinned address of the sender (`alice@dmp.example.com`). |
 | `X-DMP-Msg-Id` | Hex message identifier from the manifest. |
+| `X-DMP-Group` | (Group messages) hex id of the group. A reply goes to the sender alone. Use `dnsmesh group send` to answer everyone. |
 | `X-DMP-Timestamp` | Unix timestamp the manifest was signed at. |
 | `X-DMP-Prekey-Id` | (When prekey-consumed) the prekey index that was consumed. |
 
