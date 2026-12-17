@@ -6,8 +6,7 @@
 //! the zones of every pinned contact and group member, poll the 10 mailbox
 //! slots under each one, verify each manifest, fetch + reassemble + decrypt under the
 //! SAME zone the manifest came from, and dedupe via the replay cache.
-//! The Python receive_messages additionally supports M10 claim routing
-//! and the intro-queue quarantine flow; those land in follow-ups.
+//! Claim routing is in `claim.rs`.
 //!
 //! Deviations vs. Python:
 //!
@@ -148,7 +147,7 @@ impl DmpClient {
     /// Group messages have [`InboxMessage::group`] set. Those that cannot be
     /// shown yet are stored and returned by a later call.
     ///
-    /// Every message is returned once. Whoever calls this has to save it.
+    /// A message is not returned again. Whoever calls this has to save it.
     ///
     /// On a successful decrypt the replay cache learns the
     /// `(sender_spk, msg_id)` pair and the prekey it used (if any) is
@@ -358,7 +357,7 @@ impl DmpClient {
         // Before the message is marked as seen, so that being cut off in
         // between means doing this again and not losing it.
         if let GroupField::Tag(tag) = &group {
-            let outcome = self.open_group_message(&Arrived {
+            let opened = self.open_group_message(&Arrived {
                 sender_spk: manifest.sender_spk,
                 sender_label: message.sender_label.as_deref(),
                 blocked: standing.blocked,
@@ -368,19 +367,20 @@ impl DmpClient {
                 sent_at: message.timestamp,
                 body: &message.plaintext,
             });
+            let done = opened.and_then(|outcome| {
+                if outcome == Outcome::Done {
+                    self.mark_seen(manifest)?;
+                }
+                Ok(outcome == Outcome::Done)
+            });
             // The other messages of this check are already marked as seen, so
             // they must reach the caller. This one is looked at again.
-            let outcome = outcome.unwrap_or_else(|e| {
+            return Ok(done.unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "a group message could not be handled");
-                Outcome::Later
-            });
-            if outcome == Outcome::Later {
-                return Ok(false);
-            }
+                false
+            }));
         }
-        self.replay_cache
-            .record(&manifest.sender_spk, &manifest.msg_id, Some(manifest.exp))?;
-        self.retire_prekey(manifest.prekey_id);
+        self.mark_seen(manifest)?;
         if group != GroupField::None || standing.blocked {
             return Ok(true);
         }
@@ -408,6 +408,13 @@ impl DmpClient {
             inbox.push(message);
         }
         Ok(true)
+    }
+
+    fn mark_seen(&self, manifest: &SlotManifest) -> Result<(), ClientError> {
+        self.replay_cache
+            .record(&manifest.sender_spk, &manifest.msg_id, Some(manifest.exp))?;
+        self.retire_prekey(manifest.prekey_id);
+        Ok(())
     }
 
     /// Start the short grace period of a prekey that opened a message.

@@ -55,7 +55,7 @@ async fn poll_once(
 ) -> Result<()> {
     let client = &built.client;
     let invites = open_invites(client)?;
-    // Handed out before anything else can fail, because it comes only once.
+    // Handed out before asking another server, because it comes only once.
     let inbox = client
         .receive_messages()
         .await

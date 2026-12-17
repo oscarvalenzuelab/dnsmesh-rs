@@ -264,7 +264,7 @@ dnsmesh group leave "Dinner club"
 Only the person who made a group can add, remove, rename or close. The
 people they add must be pinned contacts. An invite from a contact is
 accepted at once, for up to ten groups of theirs. All others wait for `join`
-or `ignore`. Messages written before you join are kept for a day.
+or `ignore`, and at most 50 from strangers can wait at once. Messages written before you join are kept for a day.
 
 Instead of the name you can give the start of the id that `group list`
 shows.

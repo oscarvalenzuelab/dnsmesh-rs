@@ -189,7 +189,7 @@ fn quoted(text: &str) -> String {
 }
 
 fn show(group: &Group) {
-    println!("{}", group.name);
+    println!("name:   {:?}", group.name);
     println!("id:     {}", hex::encode(group.id));
     println!("state:  {}", state(group));
     for member in &group.members {
@@ -229,13 +229,17 @@ pub fn state(group: &Group) -> &'static str {
     }
 }
 
-/// The group meant by `wanted`: its whole name, or the start of its id.
+/// The group meant by `wanted`: its whole name, or the start of its id. Other
+/// people choose names, so a whole id always wins.
 fn find(client: &DmpClient, wanted: &str) -> Result<Group> {
     pick(client.groups()?, wanted)
 }
 
 fn pick(groups: Vec<Group>, wanted: &str) -> Result<Group> {
     let id = wanted.to_ascii_lowercase();
+    if let Some(group) = groups.iter().find(|g| hex::encode(g.id) == id) {
+        return Ok(group.clone());
+    }
     let by_id = |g: &Group| id.len() >= 4 && hex::encode(g.id).starts_with(&id);
     let mut found: Vec<Group> = groups
         .into_iter()
@@ -298,6 +302,10 @@ mod tests {
         };
         assert_eq!(pick(all(), "Dinner").unwrap().id[0], 0x12);
         assert_eq!(pick(all(), "ABCE").unwrap().id[1], 0xce);
+        let full = hex::encode(all()[0].id);
+        let mut groups = all();
+        groups.insert(0, group([0x99, 0x99], &full));
+        assert_eq!(pick(groups, &full).unwrap().id[0], 0xab);
         for (wanted, reason) in [
             ("Club", "abcd0000, abce0000"),
             ("dinner", "no group"),

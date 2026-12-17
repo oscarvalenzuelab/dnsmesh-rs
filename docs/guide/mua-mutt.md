@@ -211,9 +211,10 @@ inside mutt without extra work:
 | Header | Meaning |
 |---|---|
 | `X-DMP-Sender-SPK` | Hex of the sender's signing-public-key fingerprint. |
-| `X-DMP-Sender-Address` | Pinned address of the sender (`alice@dmp.example.com`). |
+| `X-DMP-Sender-Address` | Pinned address of the sender (`alice@dmp.example.com`). In a group, the address from its member list. |
 | `X-DMP-Msg-Id` | Hex message identifier from the manifest. |
 | `X-DMP-Group` | (Group messages) hex id of the group. A reply goes to the sender alone. Use `dnsmesh group send` to answer everyone. |
+| `X-DMP-Key-Conflict` | (Group messages) the address this sender has in the group, when your contact with that address has other keys. It may be somebody else. |
 | `X-DMP-Timestamp` | Unix timestamp the manifest was signed at. |
 | `X-DMP-Prekey-Id` | (When prekey-consumed) the prekey index that was consumed. |
 

@@ -84,6 +84,10 @@ pub fn build_envelope(msg: &InboxMessage, sender_address: Option<&str>) -> Vec<u
     let _ = writeln!(out, "X-DMP-Msg-Id: {msg_id_hex}");
     if let Some(group) = &msg.group {
         let _ = writeln!(out, "X-DMP-Group: {}", hex::encode(group.group_id));
+        if group.key_conflict {
+            // Not in From: they may be somebody else than that contact.
+            let _ = writeln!(out, "X-DMP-Key-Conflict: {}", group.sender);
+        }
     }
     let _ = writeln!(out, "X-DMP-Timestamp: {}", msg.timestamp);
     let _ = writeln!(out, "MIME-Version: 1.0");
@@ -148,6 +152,10 @@ mod tests {
         let text = String::from_utf8(build_envelope(&message, Some("bob@mesh.local"))).unwrap();
         assert!(text.contains("Subject: [DMP group] bob "));
         assert!(text.contains(&format!("X-DMP-Group: {}\n", "1f".repeat(16))));
+        assert!(!text.contains("Conflict"));
+        message.group.as_mut().unwrap().key_conflict = true;
+        let text = String::from_utf8(build_envelope(&message, None)).unwrap();
+        assert!(text.contains("X-DMP-Key-Conflict: bob@mesh.local\n"));
     }
 
     #[test]

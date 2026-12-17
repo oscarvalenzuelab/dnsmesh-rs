@@ -259,7 +259,7 @@ impl GroupStore {
         )?)
     }
 
-    /// Mark `messages` as handed out and drop their text. Says for each one
+    /// Mark `messages` as handed out at `now` and drop their text. Says for each one
     /// whether it is the caller's: another check may have taken it first.
     ///
     /// Then deletes `unwanted`, messages that still wait and arrived before
@@ -268,6 +268,7 @@ impl GroupStore {
         &self,
         messages: impl IntoIterator<Item = &'a StoredMessage>,
         unwanted: &[StoredMessage],
+        now: u64,
         waiting_since: u64,
         taken_since: u64,
     ) -> Result<Vec<bool>, StorageError> {
@@ -277,9 +278,9 @@ impl GroupStore {
             .into_iter()
             .map(|m| {
                 let changed = tx.execute(
-                    "UPDATE group_messages SET body = NULL WHERE group_id = ?1 \
+                    "UPDATE group_messages SET body = NULL, arrived_at = ?4 WHERE group_id = ?1 \
                      AND sender_spk = ?2 AND message_id = ?3 AND body IS NOT NULL",
-                    params![m.group_id, m.sender_spk, m.message_id],
+                    params![m.group_id, m.sender_spk, m.message_id, now],
                 )?;
                 Ok(changed == 1)
             })
@@ -568,11 +569,11 @@ mod tests {
         assert_eq!(store.waiting_messages().unwrap(), waiting);
         assert_eq!(store.count_waiting_messages(None).unwrap(), 2);
 
-        assert_eq!(store.take_messages([&a], &[], 0, 0).unwrap(), [true]);
+        assert_eq!(store.take_messages([&a], &[], 0, 0, 0).unwrap(), [true]);
         assert_eq!(store.waiting_messages().unwrap(), [b]);
         // Two checks for mail at once both saw it waiting.
         assert_eq!(
-            store.take_messages(&waiting, &[], 0, 0).unwrap(),
+            store.take_messages(&waiting, &[], 0, 0, 0).unwrap(),
             [false, true]
         );
         store.keep_message(&again).unwrap();
@@ -596,7 +597,7 @@ mod tests {
             store.keep_message(m).unwrap();
         }
         assert_eq!(store.waiting_messages().unwrap(), [a, b.clone(), c.clone()]);
-        store.take_messages([&b], &[], 0, 0).unwrap();
+        store.take_messages([&b], &[], 0, 0, 0).unwrap();
         store.drop_waiting_messages(&[1; 16]).unwrap();
         assert_eq!(store.waiting_messages().unwrap(), [c]);
     }
@@ -608,7 +609,7 @@ mod tests {
         store.keep_message(&a).unwrap();
         store.keep_message(&b).unwrap();
         store
-            .take_messages([], std::slice::from_ref(&a), 0, 0)
+            .take_messages([], std::slice::from_ref(&a), 0, 0, 0)
             .unwrap();
         assert_eq!(store.waiting_messages().unwrap().len(), 1);
         store.keep_message(&a).unwrap();
@@ -641,13 +642,15 @@ mod tests {
         let (a, b, c, d) = (
             message(1, 99),
             message(2, 100),
-            message(3, 49),
-            message(4, 50),
+            message(3, 1),
+            message(4, 1),
         );
         for m in [&a, &b, &c, &d] {
             store.keep_message(m).unwrap();
         }
-        store.take_messages([&c, &d], &[], 100, 50).unwrap();
+        // These count from when they were handed out.
+        store.take_messages([&c], &[], 49, 0, 0).unwrap();
+        store.take_messages([&d], &[], 50, 100, 50).unwrap();
         assert_eq!(store.waiting_messages().unwrap(), [b]);
         assert!(remembered(&d));
         assert!(!remembered(&c));

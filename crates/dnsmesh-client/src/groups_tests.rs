@@ -1959,6 +1959,42 @@ async fn the_lifetime_of_a_message_can_be_chosen() {
     assert_eq!(expiry, [300, 300]);
 }
 
+/// The last of six copies is still waiting for its turn.
+#[tokio::test(start_paused = true)]
+async fn a_queued_copy_is_not_sent_after_a_removal() {
+    let server = Arc::new(Server::default());
+    let ana = person("ana", &server).await;
+    let mut others = Vec::new();
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        let other = person(name, &server).await;
+        pin(&ana, &other).await;
+        others.push(other);
+    }
+    let id = ana
+        .create_group("Crowd", &["a", "b", "c", "d", "e", "f"])
+        .unwrap()
+        .id;
+    sync(&ana).await;
+    for other in &others {
+        check(other).await;
+        other.join_group(&id).unwrap();
+    }
+    server.log.lock().clear();
+    let (sent, ()) = tokio::join!(say(&ana, &id, "Hi"), async {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        ana.remove_group_member(&id, "f@mesh.local").unwrap();
+    });
+    assert_eq!(sent.copies.len(), 5);
+    assert_eq!(failed(&sent), [""; 0]);
+    let manifests = server
+        .log
+        .lock()
+        .iter()
+        .filter(|(_, r)| SlotManifest::parse_and_verify(r).is_some())
+        .count();
+    assert_eq!(manifests, 5);
+}
+
 /// Somebody is taken off, or we leave, while the copies go out one after the
 /// other.
 #[tokio::test(start_paused = true)]
@@ -2040,9 +2076,10 @@ async fn a_message_from_the_far_future_does_not_stop_the_mail() {
     assert_eq!(read(&ana).await, expected);
 }
 
-/// What came before it in the same check is already marked as seen.
+/// And it is no error for the rest of the check, whose messages are already
+/// marked as seen.
 #[tokio::test(start_paused = true)]
-async fn a_group_message_that_cannot_be_stored_does_not_stop_the_mail() {
+async fn a_group_message_that_cannot_be_stored_is_looked_at_again() {
     let server = Arc::new(Server::default());
     let (ana, bob, _kim, id) = friends(&server).await;
     server.log.lock().clear();
@@ -2165,6 +2202,57 @@ async fn a_text_that_was_turned_down_does_not_show_later() {
     sync(&ana).await;
     assert_eq!(read(&bob).await, texts([]));
     assert_eq!(names(&only_group(&bob)), ["ana", "bob", "kim", "eve"]);
+}
+
+/// The same, when bob finds her text and the list with her on it together.
+#[tokio::test(start_paused = true)]
+async fn a_text_from_before_its_sender_was_added_does_not_show() {
+    for (version, shown) in [(2, 0), (3, 1)] {
+        let server = Arc::new(Server::default());
+        let (ana, bob, _kim, id) = friends(&server).await;
+        let eve = person("eve", &server).await;
+        pin(&ana, &eve).await;
+        pin(&bob, &eve).await;
+        ana.rename_group(&id, "Lunch").unwrap();
+        ana.add_group_members(&id, &["eve"]).unwrap();
+        say_at(&eve, &bob, &id, version, "Let me in").await;
+        assert_eq!(read(&bob).await.len(), 0);
+        sync(&ana).await;
+        assert_eq!(read(&bob).await.len(), shown, "{version}");
+    }
+}
+
+/// Eve comes, writes and is taken off again, all before bob looks.
+#[tokio::test(start_paused = true)]
+async fn a_short_stay_is_enough_to_be_heard() {
+    let server = Arc::new(Server::default());
+    let (ana, bob, _kim, id) = friends(&server).await;
+    let eve = person("eve", &server).await;
+    pin(&ana, &eve).await;
+    let before = bob.group_store.get(&id).unwrap().unwrap();
+    ana.add_group_members(&id, &["eve"]).unwrap();
+    sync(&ana).await;
+    assert_eq!(read(&bob).await, texts([]));
+    let tag = GroupTag {
+        group_id: id,
+        kind: GroupKind::Message,
+        version: 2,
+        message_id: [1; 16],
+    };
+    bob.open_group_message(&Arrived {
+        sender_spk: eve.my_spk(),
+        sender_label: None,
+        blocked: false,
+        tag: &tag,
+        before: Some(&before),
+        copy_id: [2; 16],
+        sent_at: 0,
+        body: b"Hi",
+    })
+    .unwrap();
+    ana.remove_group_member(&id, "eve@mesh.local").unwrap();
+    sync(&ana).await;
+    assert_eq!(read(&bob).await, texts([("eve@mesh.local", "Hi")]));
 }
 
 /// Strangers can make up groups we never hear of.

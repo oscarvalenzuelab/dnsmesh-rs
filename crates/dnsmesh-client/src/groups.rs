@@ -256,7 +256,7 @@ fn judge(group: Option<&StoredGroup>, spk: &[u8; 32], version: u64) -> Verdict {
         // It may have overtaken the invite.
         return Verdict::Wait;
     };
-    let listed = find(group, spk).is_some_and(is_in);
+    let listed = find(group, spk).is_some_and(|m| may_write(m, version));
     match group.state {
         GroupState::Joined if listed => Verdict::Show,
         GroupState::Invited if listed => Verdict::Wait,
@@ -269,6 +269,12 @@ fn judge(group: Option<&StoredGroup>, spk: &[u8; 32], version: u64) -> Verdict {
 /// As far as we know. Somebody can have left before the owner's list says so.
 fn is_in(member: &StoredMember) -> bool {
     !member.removed && !member.has_left
+}
+
+/// Whether a text is from this stay in the group. The sender had `version` of
+/// the list, and so did not know yet of being added in a later one.
+fn may_write(member: &StoredMember, version: u64) -> bool {
+    is_in(member) && version >= member.since
 }
 
 /// The list as everyone else should see it.
@@ -814,16 +820,24 @@ impl DmpClient {
     fn keep_text(&self, mail: &Arrived<'_>, now: u64) -> Result<(), ClientError> {
         // Mail comes in any order. Text that is found together with the list
         // that takes its sender off was most likely written before it.
-        let sender = mail
+        let version = mail.tag.version;
+        let mut sender = mail
             .before
             .filter(|g| g.state == GroupState::Joined)
             .and_then(|g| find(g, &mail.sender_spk))
-            .filter(|m| is_in(m))
+            .filter(|m| may_write(m, version))
             .map(|m| m.address.clone());
         if sender.is_none() {
             let group = self.group_store.get(&mail.tag.group_id)?;
-            let room = match judge(group.as_ref(), &mail.sender_spk, mail.tag.version) {
-                Verdict::Show => true,
+            let room = match judge(group.as_ref(), &mail.sender_spk, version) {
+                Verdict::Show => {
+                    // A list in this same check may take them off again.
+                    sender = group
+                        .as_ref()
+                        .and_then(|g| find(g, &mail.sender_spk))
+                        .map(|m| m.address.clone());
+                    true
+                }
                 Verdict::Wait => {
                     // Strangers can make up groups, and must not use up the
                     // room of those we know.
@@ -900,6 +914,7 @@ impl DmpClient {
         let ours = self.group_store.take_messages(
             shown.iter().map(|(message, _)| message),
             &unwanted,
+            now,
             now.saturating_sub(HOLD_SECONDS),
             now.saturating_sub(REMEMBER_MESSAGE_SECONDS),
         )?;
