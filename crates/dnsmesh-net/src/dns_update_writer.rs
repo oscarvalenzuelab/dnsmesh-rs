@@ -16,16 +16,20 @@
 //! - TCP fallback on silence too. When UDP gets no response at all we
 //!   retry once over TCP before giving up: many corporate, guest and
 //!   hotel networks drop outbound UDP/53 to anything but their own
-//!   resolver and let TCP/53 through. An answer with any RCODE
-//!   (REFUSED, NOTAUTH, BADTIME...) is never retried; it is the server's
-//!   verdict, not a transport problem. Each attempt signs its own copy of
-//!   the UPDATE, so the TCP send carries a fresh TSIG rather than a
-//!   replay of the UDP one.
-//! - Failures don't bubble up as errors — we surface `Ok(false)` to
-//!   match the [`DnsRecordWriter`] contract. Transport errors, REFUSED,
-//!   NXRRSET, SERVFAIL, signature failures, timeouts: all map to
-//!   `Ok(false)` after a `tracing::warn`. Construction-time validation
-//!   errors (empty zone, invalid TSIG key) are the only `Err` path.
+//!   resolver and let TCP/53 through. A local UDP send error (network
+//!   unreachable, permission denied) is treated the same way. A reply
+//!   with any RCODE (REFUSED, NOTAUTH, BADTIME...), or one that fails
+//!   TSIG verification, is never retried; it is the server's verdict,
+//!   not a transport problem. Each attempt signs its own copy of the
+//!   UPDATE, so the TCP send carries a fresh TSIG rather than a replay of
+//!   the UDP one.
+//! - Failures come back as errors carrying their cause. A reply from the
+//!   server that is not NOERROR, or that cannot be verified, is
+//!   [`NetError::UpdateRejected`]. No usable reply on either transport
+//!   (silence, a refused connect, a stream closed or reset) is
+//!   [`NetError::UpdateNoResponse`], naming what happened on each. An
+//!   owner name outside the zone is the one case still reported as
+//!   `Ok(false)`, since nothing was sent.
 //!
 //! Hostname resolution is the caller's job. Unlike the Python writer
 //! (which threads a `ResolverPool` into `_resolve_to_ip`), this Rust
@@ -44,6 +48,7 @@ use hickory_net::tcp::TcpClientStream;
 use hickory_net::udp::UdpClientStream;
 use hickory_net::DnsHandle;
 use hickory_net::DnsMultiplexer;
+use hickory_net::NetError as HickoryNetError;
 use hickory_proto::op::DnsResponse;
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::rdata::TXT;
@@ -215,17 +220,16 @@ impl DnsUpdateWriter {
         let udp_leg = match udp_outcome {
             UdpOutcome::Ok(resp) => return self.check_rcode(&resp, op, name),
             UdpOutcome::Truncated => "UDP: response truncated".to_string(),
-            UdpOutcome::NoResponse => {
-                format!("UDP: no response after {:?}", self.timeout)
-            }
-            UdpOutcome::Failed(e) => {
-                // Something came back or broke locally; that is not the
-                // silence a filtered network produces, so no TCP retry.
+            UdpOutcome::NoAnswer(what) => format!("UDP: {what}"),
+            UdpOutcome::BadReply(e) => {
+                // A reply arrived and could not be used (most often an
+                // unsigned NOTAUTH/BADKEY that fails TSIG verification).
+                // The server answered, so no TCP retry.
                 tracing::warn!("DNS UPDATE UDP for {}/{} failed: {}", op, name, e);
                 return Err(NetError::UpdateRejected {
                     name: name.to_string(),
                     server: self.server.to_string(),
-                    rcode: e,
+                    rcode: format!("unusable reply over UDP: {e}"),
                 });
             }
         };
@@ -238,15 +242,20 @@ impl DnsUpdateWriter {
         // The unsigned message goes down again: the TCP multiplexer signs
         // it itself, with a fresh time and MAC for this send.
         let tcp_leg = match self.send_tcp(&message, signer, provider).await {
-            TcpOutcome::Ok(resp) => return self.check_rcode(&resp, op, name),
-            TcpOutcome::NoResponse => format!("TCP: no response after {:?}", self.timeout),
-            TcpOutcome::ConnectFailed(e) => format!("TCP: could not connect: {e}"),
-            TcpOutcome::Failed(e) => {
-                tracing::warn!("DNS UPDATE TCP retry for {}/{} failed: {}", op, name, e);
+            Exchange::Answered(resp) => return self.check_rcode(&resp, op, name),
+            Exchange::NoAnswer(what) => format!("TCP: {what}"),
+            Exchange::BadReply(e) => {
+                tracing::warn!(
+                    "DNS UPDATE TCP retry for {}/{} failed after {}: {}",
+                    op,
+                    name,
+                    udp_leg,
+                    e
+                );
                 return Err(NetError::UpdateRejected {
                     name: name.to_string(),
                     server: self.server.to_string(),
-                    rcode: format!("TCP retry failed: {e}"),
+                    rcode: format!("unusable reply over TCP: {e}"),
                 });
             }
         };
@@ -312,8 +321,8 @@ impl DnsUpdateWriter {
         match result {
             Exchange::Answered(resp) if resp.truncation => UdpOutcome::Truncated,
             Exchange::Answered(resp) => UdpOutcome::Ok(resp),
-            Exchange::NoResponse => UdpOutcome::NoResponse,
-            Exchange::Failed(e) => UdpOutcome::Failed(e),
+            Exchange::NoAnswer(what) => UdpOutcome::NoAnswer(what),
+            Exchange::BadReply(e) => UdpOutcome::BadReply(e),
         }
     }
 
@@ -322,12 +331,12 @@ impl DnsUpdateWriter {
         message: &Message,
         signer: TSigner,
         provider: TokioRuntimeProvider,
-    ) -> TcpOutcome {
+    ) -> Exchange {
         let (connect, sender) =
             TcpClientStream::new(self.server, None, Some(self.timeout), provider);
         let stream = match connect.await {
             Ok(stream) => stream,
-            Err(e) => return TcpOutcome::ConnectFailed(e.to_string()),
+            Err(e) => return Exchange::NoAnswer(format!("could not connect: {e}")),
         };
         let multiplexer = DnsMultiplexer::new(stream, sender)
             .with_timeout(self.timeout)
@@ -337,27 +346,17 @@ impl DnsUpdateWriter {
         let result = run_update(&mut client, message.clone(), self.timeout).await;
         drop(client);
         let _ = bg_handle.await;
-        match result {
-            Exchange::Answered(resp) => TcpOutcome::Ok(resp),
-            Exchange::NoResponse => TcpOutcome::NoResponse,
-            Exchange::Failed(e) => TcpOutcome::Failed(e),
-        }
+        result
     }
 }
 
 enum UdpOutcome {
     Ok(DnsResponse),
     Truncated,
-    /// Nothing came back within the timeout.
-    NoResponse,
-    Failed(String),
-}
-
-enum TcpOutcome {
-    Ok(DnsResponse),
-    NoResponse,
-    ConnectFailed(String),
-    Failed(String),
+    /// No usable reply, see [`Exchange::NoAnswer`].
+    NoAnswer(String),
+    /// A reply that could not be used, see [`Exchange::BadReply`].
+    BadReply(String),
 }
 
 /// What one request/response exchange produced.
@@ -365,10 +364,28 @@ enum Exchange {
     /// A response arrived and passed TSIG verification. Its RCODE may
     /// still be an error; that is for the caller to read.
     Answered(DnsResponse),
-    /// Nothing arrived before the timeout.
-    NoResponse,
-    /// Anything else: a response that failed verification, a socket error.
-    Failed(String),
+    /// Nothing usable came back because of the transport: silence, a
+    /// local send error, a refused connect, a stream closed or reset.
+    /// Carries what happened, for the error message.
+    NoAnswer(String),
+    /// Bytes came back from the server but did not make a usable
+    /// response: TSIG verification failed, or the reply did not parse.
+    BadReply(String),
+}
+
+/// Whether a hickory error means the server replied with something
+/// unusable, as opposed to the transport failing. Parse and TSIG
+/// verification failures arrive as `Proto`; socket errors, closed
+/// streams and timeouts arrive as `Io`, `Timeout` or a message.
+fn is_reply_error(e: &HickoryNetError) -> bool {
+    matches!(
+        e,
+        HickoryNetError::Proto(_)
+            | HickoryNetError::Dns(_)
+            | HickoryNetError::QueryCaseMismatch
+            | HickoryNetError::ForeignClassRecord { .. }
+            | HickoryNetError::Truncated
+    )
 }
 
 /// Send `message` through `client` and wait for the (single) response.
@@ -393,8 +410,9 @@ async fn run_update(
     let mut response_stream = client.send(DnsRequest::new(message, opts));
     match tokio::time::timeout(timeout, response_stream.next()).await {
         Ok(Some(Ok(resp))) => Exchange::Answered(resp),
-        Ok(Some(Err(e))) => Exchange::Failed(e.to_string()),
-        Ok(None) | Err(_) => Exchange::NoResponse,
+        Ok(Some(Err(e))) if is_reply_error(&e) => Exchange::BadReply(e.to_string()),
+        Ok(Some(Err(e))) => Exchange::NoAnswer(e.to_string()),
+        Ok(None) | Err(_) => Exchange::NoAnswer(format!("no response after {timeout:?}")),
     }
 }
 
@@ -677,6 +695,7 @@ mod tests {
     // with the runtime the writer runs on.
 
     use hickory_proto::op::ResponseCode;
+    use hickory_proto::rr::rdata::tsig::TsigError;
     use hickory_proto::rr::TSigResponseContext;
     use std::io::{Read, Write};
     use std::net::{TcpListener, UdpSocket};
@@ -706,6 +725,21 @@ mod tests {
     /// MAC). The writer verifies response signatures, so an unsigned reply
     /// would never reach the RCODE check.
     fn signed_response(request: &[u8], rcode: ResponseCode) -> Vec<u8> {
+        response_with(request, rcode, ReplyTsig::Signed(None))
+    }
+
+    /// How the fake server attaches TSIG to its reply.
+    #[derive(Clone, Copy, Debug)]
+    enum ReplyTsig {
+        /// Signed with the shared key, optionally carrying a TSIG error
+        /// such as BADTIME (RFC 8945 section 5.2.3: still signed).
+        Signed(Option<TsigError>),
+        /// Unsigned TSIG with BADKEY, what a server sends for a key it
+        /// does not know (RFC 8945 section 5.2.2).
+        UnknownKey,
+    }
+
+    fn response_with(request: &[u8], rcode: ResponseCode, tsig: ReplyTsig) -> Vec<u8> {
         let signer = test_key().to_signer(DEFAULT_FUDGE_SECS).unwrap();
         let (request_mac, _, _) = signer
             .verify_message_byte(request, None, true)
@@ -721,9 +755,15 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let tsig = TSigResponseContext::new(req.id, now, signer, request_mac, None)
-            .sign(&unsigned)
-            .unwrap();
+        let context = match tsig {
+            ReplyTsig::Signed(error) => {
+                TSigResponseContext::new(req.id, now, signer, request_mac, error)
+            }
+            ReplyTsig::UnknownKey => {
+                TSigResponseContext::unknown_key(req.id, now, signer.signer_name().clone())
+            }
+        };
+        let tsig = context.sign(&unsigned).unwrap();
         resp.set_signature(tsig);
         resp.to_vec().unwrap()
     }
@@ -757,15 +797,61 @@ mod tests {
 
     /// Answer the first UDP datagram with a signed `rcode`.
     fn answer_one_udp(socket: UdpSocket, rcode: ResponseCode) -> std::thread::JoinHandle<()> {
+        answer_one_udp_with(socket, rcode, ReplyTsig::Signed(None))
+    }
+
+    fn answer_one_udp_with(
+        socket: UdpSocket,
+        rcode: ResponseCode,
+        tsig: ReplyTsig,
+    ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             socket
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
             let mut buf = [0u8; 4096];
             let (n, from) = socket.recv_from(&mut buf).unwrap();
-            let response = signed_response(&buf[..n], rcode);
+            let response = response_with(&buf[..n], rcode, tsig);
             socket.send_to(&response, from).unwrap();
         })
+    }
+
+    /// Accept one TCP connection, read the framed request, then close
+    /// without answering: a middlebox that lets the handshake through and
+    /// then kills the flow.
+    fn close_after_request(listener: TcpListener) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut len = [0u8; 2];
+            conn.read_exact(&mut len).unwrap();
+            let mut request = vec![0u8; u16::from_be_bytes(len) as usize];
+            conn.read_exact(&mut request).unwrap();
+            drop(conn);
+        })
+    }
+
+    /// Panic if anything completed a TCP handshake with `listener`. A
+    /// retry leaves its connection in the backlog even unaccepted.
+    fn assert_no_tcp_connection(listener: &TcpListener, case: &str) {
+        listener.set_nonblocking(true).unwrap();
+        match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok((_, peer)) => panic!("{case}: retried over TCP (connection from {peer})"),
+            Err(e) => panic!("{case}: unexpected accept error: {e}"),
+        }
+    }
+
+    fn assert_no_answer_naming_both(err: &NetError) {
+        let text = err.to_string();
+        assert!(
+            matches!(err, NetError::UpdateNoResponse { .. }),
+            "transport failure must be UpdateNoResponse, got {err:?}"
+        );
+        assert!(text.contains("UDP"), "error should name UDP: {text}");
+        assert!(text.contains("TCP"), "error should name TCP: {text}");
+        assert!(!text.contains("rejected"), "not a rejection: {text}");
     }
 
     #[tokio::test]
@@ -847,5 +933,93 @@ mod tests {
             "silence must be reported as UpdateNoResponse: {err:?}"
         );
         drop((silent_udp, tcp));
+    }
+
+    #[tokio::test]
+    async fn notauth_badtime_and_badkey_over_udp_are_answers_and_are_not_retried() {
+        let cases = [
+            ("NOTAUTH", ResponseCode::NotAuth, ReplyTsig::Signed(None)),
+            (
+                "NOTAUTH with TSIG BADTIME",
+                ResponseCode::NotAuth,
+                ReplyTsig::Signed(Some(TsigError::BadTime)),
+            ),
+            (
+                "NOTAUTH with unsigned BADKEY",
+                ResponseCode::NotAuth,
+                ReplyTsig::UnknownKey,
+            ),
+            ("SERVFAIL", ResponseCode::ServFail, ReplyTsig::Signed(None)),
+        ];
+        for (case, rcode, tsig) in cases {
+            let (udp, tcp) = bind_udp_and_tcp();
+            let server = udp.local_addr().unwrap();
+            let udp_server = answer_one_udp_with(udp, rcode, tsig);
+
+            let err = writer_for(server)
+                .publish_txt_record("alice.example.com", "value", 60)
+                .await
+                .expect_err(case);
+            udp_server.join().unwrap();
+
+            assert!(
+                matches!(err, NetError::UpdateRejected { .. }),
+                "{case}: a server answer must be UpdateRejected, got {err:?}"
+            );
+            assert_no_tcp_connection(&tcp, case);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_rcode_answered_over_tcp_is_final() {
+        let (silent_udp, tcp) = bind_udp_and_tcp();
+        let server = silent_udp.local_addr().unwrap();
+        let tcp_server = answer_one_tcp(tcp, ResponseCode::Refused);
+
+        let err = writer_for(server)
+            .publish_txt_record("alice.example.com", "value", 60)
+            .await
+            .expect_err("REFUSED over TCP must surface as an error");
+        tcp_server.join().unwrap();
+
+        match &err {
+            NetError::UpdateRejected { rcode, .. } => assert!(
+                rcode.to_lowercase().contains("refused"),
+                "rcode should name REFUSED, got {rcode:?}"
+            ),
+            other => panic!("expected UpdateRejected, got {other:?}"),
+        }
+        drop(silent_udp);
+    }
+
+    #[tokio::test]
+    async fn a_tcp_stream_closed_without_a_response_is_no_answer() {
+        let (silent_udp, tcp) = bind_udp_and_tcp();
+        let server = silent_udp.local_addr().unwrap();
+        let tcp_server = close_after_request(tcp);
+
+        let err = writer_for(server)
+            .publish_txt_record("alice.example.com", "value", 60)
+            .await
+            .expect_err("no answer on either transport must be an error");
+        tcp_server.join().unwrap();
+
+        assert_no_answer_naming_both(&err);
+        drop(silent_udp);
+    }
+
+    #[tokio::test]
+    async fn a_local_udp_send_error_falls_through_to_tcp() {
+        // Sending to the limited broadcast address without SO_BROADCAST
+        // fails locally at send time, the same shape as "network
+        // unreachable". TCP to it fails too, so both legs are reported.
+        let server: SocketAddr = "255.255.255.255:53".parse().unwrap();
+
+        let err = writer_for(server)
+            .publish_txt_record("alice.example.com", "value", 60)
+            .await
+            .expect_err("both transports must fail");
+
+        assert_no_answer_naming_both(&err);
     }
 }
