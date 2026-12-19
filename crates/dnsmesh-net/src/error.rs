@@ -37,6 +37,21 @@ pub enum NetError {
         server: String,
         rcode: String,
     },
+    /// No answer came back to a DNS UPDATE over any transport tried. This is
+    /// a network-path problem, not a verdict from the server, so it is kept
+    /// apart from [`NetError::UpdateRejected`]: the reader should look at
+    /// what sits between them and the server, not at the server.
+    #[error(
+        "no answer from {server} to the DNS UPDATE for {name} ({tried}); \
+         the network may be blocking outbound DNS on port 53"
+    )]
+    UpdateNoResponse {
+        name: String,
+        server: String,
+        /// Each transport tried and what happened, e.g.
+        /// `UDP: no response after 5s; TCP: could not connect: ...`.
+        tried: String,
+    },
     #[error("authoritative write failed: {0}")]
     WriteFailed(String),
     /// A lower-level DNS protocol error escaped a backend that didn't translate it.
