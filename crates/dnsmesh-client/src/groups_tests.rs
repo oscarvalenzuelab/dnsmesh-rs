@@ -12,7 +12,7 @@ use dnsmesh_core::manifest::SlotManifest;
 use super::*;
 use crate::addressing::hash12;
 use crate::client::DmpClientConfig;
-use crate::receive::{Decoded, InboxMessage, Standing};
+use crate::receive::{Decoded, Handoff, InboxMessage, Standing};
 
 const ZONE: &str = "mesh.local";
 
@@ -2118,11 +2118,11 @@ async fn a_group_message_that_cannot_be_stored_is_looked_at_again() {
     };
     // The database has no room for a number this big.
     for (version, done) in [(u64::MAX, false), (1, true)] {
-        let mut inbox = Vec::new();
+        let mut inbox = Handoff::default();
         let settled = ana.settle(&manifest, decoded(version), standing, &[], &mut inbox);
         assert_eq!(settled.unwrap(), done);
         assert_eq!(seen(), done);
-        assert_eq!(inbox, []);
+        assert!(inbox.is_empty());
     }
 }
 
