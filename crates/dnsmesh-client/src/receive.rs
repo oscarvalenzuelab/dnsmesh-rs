@@ -109,7 +109,7 @@ fn parse_chunk_txt(record: &str) -> Option<Vec<u8>> {
 const SLOT_QUERY_CONCURRENCY: usize = 10;
 
 /// TXT answer for one slot name, `None` when the slot is empty.
-type SlotAnswer = Option<Vec<String>>;
+pub(crate) type SlotAnswer = Option<Vec<String>>;
 
 /// Look up every name concurrently and return the answers in the order the
 /// names were given, so callers process records exactly as a one-at-a-time
