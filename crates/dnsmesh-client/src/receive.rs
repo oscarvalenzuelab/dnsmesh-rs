@@ -135,6 +135,32 @@ pub(crate) fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Private messages opened in one check and not handed to the caller yet.
+///
+/// They are not marked as seen until [`DmpClient::hand_over`], which does
+/// not wait on anything. A check that is stopped before then, because the
+/// app closed or the task was dropped, leaves them unseen and the next check
+/// opens them again.
+#[derive(Default)]
+pub(crate) struct Handoff {
+    opened: Vec<(InboxMessage, SlotManifest)>,
+}
+
+impl Handoff {
+    /// True if this check already opened the message, so it is not opened
+    /// twice before it is marked as seen.
+    pub(crate) fn holds(&self, sender_spk: &[u8; 32], msg_id: &[u8; 16]) -> bool {
+        self.opened
+            .iter()
+            .any(|(_, m)| m.sender_spk == *sender_spk && m.msg_id == *msg_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.opened.is_empty()
+    }
+}
+
 /// What a check found, with any message it could not check.
 ///
 /// A message that could not be checked (a store error, a lookup that
@@ -143,7 +169,8 @@ pub(crate) fn unix_now() -> u64 {
 /// `some messages could not be checked: <error>`.
 #[derive(Debug, Default)]
 pub struct Received {
-    /// The messages opened, already marked as seen: the caller must keep them.
+    /// The messages opened, marked as seen just before they were returned:
+    /// the caller must keep them.
     pub messages: Vec<InboxMessage>,
     /// How many messages could not be checked.
     pub unchecked: usize,
@@ -165,6 +192,9 @@ impl DmpClient {
     /// shown yet are stored and returned by a later call.
     ///
     /// A message is not returned again. Whoever calls this has to save it.
+    /// It is marked as seen only when the check ends, so a check that is
+    /// stopped part way (the future dropped) loses nothing: the next one
+    /// returns what it had opened.
     ///
     /// On a successful decrypt the replay cache learns the
     /// `(sender_spk, msg_id)` pair and the prekey it used (if any) is
@@ -194,7 +224,7 @@ impl DmpClient {
 
         let (zones, answers) = self.read_mailboxes(&listed, &groups).await?;
 
-        let mut results: Vec<InboxMessage> = Vec::new();
+        let mut opened = Handoff::default();
         let mut unpublished: HashSet<u32> = HashSet::new();
         let mut failures = Failures::default();
         let now = unix_now();
@@ -275,9 +305,10 @@ impl DmpClient {
                         // dedup intro-queue traffic too: a quarantined
                         // message that the user later accepts shouldn't
                         // re-quarantine on the next poll.
-                        if self
-                            .replay_cache
-                            .has_seen(&manifest.sender_spk, &manifest.msg_id)?
+                        if opened.holds(&manifest.sender_spk, &manifest.msg_id)
+                            || self
+                                .replay_cache
+                                .has_seen(&manifest.sender_spk, &manifest.msg_id)?
                         {
                             return Ok(());
                         }
@@ -288,13 +319,13 @@ impl DmpClient {
                             quarantine,
                             blocked,
                         };
-                        if !self.settle(&manifest, decoded, standing, &groups, &mut results)? {
+                        if !self.settle(&manifest, decoded, standing, &groups, &mut opened)? {
                             return Ok(());
                         }
-                        // Last, because it waits on the network. The message is
-                        // already marked as seen, so an introduction must be in
-                        // the queue before anything can interrupt us. `results`
-                        // is still lost if the caller drops this future.
+                        // Last, because it waits on the network. An introduction
+                        // is already queued and marked as seen. A private
+                        // message is not marked yet, so if the caller drops this
+                        // future here the next check opens it again.
                         if unpublished.insert(manifest.prekey_id) {
                             self.unpublish_prekey(manifest.prekey_id).await;
                         }
@@ -306,7 +337,9 @@ impl DmpClient {
             }
         }
 
-        // Nothing below may wait on the network: what is taken is gone.
+        // Nothing below may wait on the network: what is marked or taken is
+        // gone unless it reaches the caller.
+        let mut results = self.hand_over(opened, &mut failures);
         match self.take_group_messages() {
             Ok(messages) => results.extend(messages),
             // They stay stored. What is in `results` does not.
@@ -370,7 +403,9 @@ impl DmpClient {
         Ok((zones, answers))
     }
 
-    /// Give an opened message its place, and mark it as seen.
+    /// Give an opened message its place, and mark it as seen. A private
+    /// message for the inbox goes into `inbox` and is marked as seen later,
+    /// by [`Self::hand_over`].
     ///
     /// `false` if it has to be looked at again on the next check. It then
     /// stays unseen and its prekey stays in use. `groups` is how they were
@@ -382,7 +417,7 @@ impl DmpClient {
         decoded: Decoded,
         standing: Standing,
         groups: &[StoredGroup],
-        inbox: &mut Vec<InboxMessage>,
+        inbox: &mut Handoff,
     ) -> Result<bool, ClientError> {
         let Decoded { message, group } = decoded;
         // Before the message is marked as seen, so that being cut off in
@@ -440,10 +475,24 @@ impl DmpClient {
             })?;
             self.mark_seen(manifest)?;
         } else {
-            self.mark_seen(manifest)?;
-            inbox.push(message);
+            inbox.opened.push((message, manifest.clone()));
         }
         Ok(true)
+    }
+
+    /// Mark the messages of a check as seen and return them. This does not
+    /// wait on anything, so once it starts the caller gets the messages. One
+    /// that cannot be marked is left out and noted in `failures`: it stays
+    /// unseen and comes again on the next check.
+    pub(crate) fn hand_over(&self, handoff: Handoff, failures: &mut Failures) -> Vec<InboxMessage> {
+        let mut messages = Vec::with_capacity(handoff.opened.len());
+        for (message, manifest) in handoff.opened {
+            match self.mark_seen(&manifest) {
+                Ok(()) => messages.push(message),
+                Err(e) => failures.note(Err(e)),
+            }
+        }
+        messages
     }
 
     fn mark_seen(&self, manifest: &SlotManifest) -> Result<(), ClientError> {

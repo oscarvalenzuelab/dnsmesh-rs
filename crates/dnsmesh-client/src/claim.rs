@@ -40,7 +40,7 @@ use crate::addressing::{
 };
 use crate::client::DmpClient;
 use crate::error::ClientError;
-use crate::receive::{query_slots, InboxMessage, Received, SlotAnswer, Standing};
+use crate::receive::{query_slots, Handoff, InboxMessage, Received, SlotAnswer, Standing};
 
 /// Acceptable clock skew when verifying inbound claim freshness. Matches
 /// the Python default in `dmp/core/claim.py` (60 seconds).
@@ -299,9 +299,10 @@ impl DmpClient {
     ///
     /// A claim whose manifest cannot be looked up is skipped and stays
     /// unseen, so the next call tries it again. Messages are marked as seen
-    /// when they are opened, so once one is opened this returns it, even if
-    /// a later lookup fails: the error is logged, not returned. With nothing
-    /// opened the error is returned.
+    /// when the check ends, just before they are returned, so once one is
+    /// opened this returns it, even if a later lookup fails: the error is
+    /// logged, not returned. With nothing opened the error is returned. A
+    /// call that is stopped part way marks nothing it had not handed over.
     ///
     /// Routing semantics match [`Self::receive_messages`]:
     ///
@@ -349,7 +350,7 @@ impl DmpClient {
         let answers = self.read_claim_slots(provider_zone).await?;
 
         let now = unix_now();
-        let mut delivered: Vec<InboxMessage> = Vec::new();
+        let mut opened = Handoff::default();
         let mut unpublished: HashSet<u32> = HashSet::new();
         let mut failures = Failures::default();
 
@@ -399,9 +400,10 @@ impl DmpClient {
                     {
                         return Ok(());
                     }
-                    if self
-                        .replay_cache
-                        .has_seen(&claim.sender_spk, &claim.msg_id)?
+                    if opened.holds(&claim.sender_spk, &claim.msg_id)
+                        || self
+                            .replay_cache
+                            .has_seen(&claim.sender_spk, &claim.msg_id)?
                     {
                         return Ok(());
                     }
@@ -424,7 +426,7 @@ impl DmpClient {
                         quarantine,
                         blocked,
                     };
-                    if !self.settle(&manifest, decoded, standing, &groups, &mut delivered)? {
+                    if !self.settle(&manifest, decoded, standing, &groups, &mut opened)? {
                         return Ok(());
                     }
                     // Last, for the same reason as in `receive_messages`.
@@ -437,6 +439,7 @@ impl DmpClient {
                 failures.note(checked);
             }
         }
+        let delivered = self.hand_over(opened, &mut failures);
         Ok(failures.with(delivered))
     }
 
