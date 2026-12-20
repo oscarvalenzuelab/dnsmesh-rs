@@ -40,7 +40,7 @@ use crate::addressing::{
 };
 use crate::client::DmpClient;
 use crate::error::ClientError;
-use crate::receive::{query_slots, InboxMessage, Standing};
+use crate::receive::{query_slots, InboxMessage, Received, SlotAnswer, Standing};
 
 /// Acceptable clock skew when verifying inbound claim freshness. Matches
 /// the Python default in `dmp/core/claim.py` (60 seconds).
@@ -297,6 +297,12 @@ impl DmpClient {
     /// to this client, fetch + decrypt each referenced manifest, and
     /// return the deliverable inbox messages.
     ///
+    /// A claim whose manifest cannot be looked up is skipped and stays
+    /// unseen, so the next call tries it again. Messages are marked as seen
+    /// when they are opened, so once one is opened this returns it, even if
+    /// a later lookup fails: the error is logged, not returned. With nothing
+    /// opened the error is returned.
+    ///
     /// Routing semantics match [`Self::receive_messages`]:
     ///
     /// * Replay-cache dedup keyed on `(sender_spk, msg_id)`.
@@ -317,6 +323,16 @@ impl DmpClient {
         &self,
         provider_zone: &str,
     ) -> Result<Vec<InboxMessage>, ClientError> {
+        keep_opened(self.receive_via_claim_reporting(provider_zone).await?)
+    }
+
+    /// [`Self::receive_via_claim`], also saying which messages could not be
+    /// checked, so the caller can show it. The messages returned are marked
+    /// as seen whether or not there is an error.
+    pub async fn receive_via_claim_reporting(
+        &self,
+        provider_zone: &str,
+    ) -> Result<Received, ClientError> {
         if provider_zone.is_empty() {
             return Err(ClientError::InvalidConfig(
                 "receive_via_claim: provider_zone must not be empty".to_string(),
@@ -330,98 +346,110 @@ impl DmpClient {
         let group_peers = self.group_peers(&groups);
         let tofu_mode = pinned.is_empty() && !Self::in_a_group(&groups);
 
-        let names = (0..=MAX_SLOT)
-            .map(|slot| claim_rrset_name(&self.user_id, slot, provider_zone))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| ClientError::InvalidConfig(format!("claim_rrset_name: {e}")))?;
-        let answers = query_slots(&self.reader, names)
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
+        let answers = self.read_claim_slots(provider_zone).await?;
 
         let now = unix_now();
         let mut delivered: Vec<InboxMessage> = Vec::new();
         let mut unpublished: HashSet<u32> = HashSet::new();
+        let mut failures = Failures::default();
 
         for (slot, records) in (0..=MAX_SLOT).zip(answers) {
             for record in &records.unwrap_or_default() {
-                let Some(claim) =
-                    ClaimRecord::parse_and_verify(record, Some(now), CLAIM_TS_SKEW_SECONDS)
-                else {
-                    continue;
-                };
-                // Embedded slot in the claim must match the slot label
-                // it was published at — otherwise we'd be willing to
-                // honor a record that happened to land under a wrong
-                // label.
-                if claim.slot != slot {
-                    continue;
-                }
-                let in_pinned_set = pinned.contains(&claim.sender_spk);
-                let rotation_accepted =
-                    if !in_pinned_set && !tofu_mode && self.rotation_chain_enabled {
-                        crate::rotation_chain::rotation_manifest_accepted(
+                // One message failing leaves it unseen and does not stop the rest.
+                let checked: Result<(), ClientError> = async {
+                    let Some(claim) =
+                        ClaimRecord::parse_and_verify(record, Some(now), CLAIM_TS_SKEW_SECONDS)
+                    else {
+                        return Ok(());
+                    };
+                    // Embedded slot in the claim must match the slot label
+                    // it was published at — otherwise we'd be willing to
+                    // honor a record that happened to land under a wrong
+                    // label.
+                    if claim.slot != slot {
+                        return Ok(());
+                    }
+                    let in_pinned_set = pinned.contains(&claim.sender_spk);
+                    let rotation_accepted =
+                        if !in_pinned_set && !tofu_mode && self.rotation_chain_enabled {
+                            crate::rotation_chain::rotation_manifest_accepted(
+                                &self.reader,
+                                &listed,
+                                &claim.sender_spk,
+                            )
+                            .await?
+                        } else {
+                            false
+                        };
+                    let quarantine = !tofu_mode && !in_pinned_set && !rotation_accepted;
+                    let blocked = !in_pinned_set
+                        && !rotation_accepted
+                        && self.intro_queue.is_blocked(&claim.sender_spk)?;
+                    if quarantine && blocked && !group_peers.contains(&claim.sender_spk) {
+                        return Ok(());
+                    }
+                    if in_pinned_set
+                        && self.rotation_chain_enabled
+                        && crate::rotation_chain::rotation_manifest_revoked(
                             &self.reader,
                             &listed,
                             &claim.sender_spk,
                         )
                         .await?
-                    } else {
-                        false
+                    {
+                        return Ok(());
+                    }
+                    if self
+                        .replay_cache
+                        .has_seen(&claim.sender_spk, &claim.msg_id)?
+                    {
+                        return Ok(());
+                    }
+                    let found = self
+                        .lookup_manifest_for_claim(&claim, &claim.sender_mailbox_domain)
+                        .await;
+                    let Some(manifest) = found? else {
+                        return Ok(());
                     };
-                let quarantine = !tofu_mode && !in_pinned_set && !rotation_accepted;
-                let blocked = !in_pinned_set
-                    && !rotation_accepted
-                    && self.intro_queue.is_blocked(&claim.sender_spk)?;
-                if quarantine && blocked && !group_peers.contains(&claim.sender_spk) {
-                    continue;
+                    if manifest.is_expired(Some(now)) {
+                        return Ok(());
+                    }
+                    let Some(decoded) = self
+                        .fetch_and_decrypt(&manifest, &claim.sender_mailbox_domain)
+                        .await
+                    else {
+                        return Ok(());
+                    };
+                    let standing = Standing {
+                        quarantine,
+                        blocked,
+                    };
+                    if !self.settle(&manifest, decoded, standing, &groups, &mut delivered)? {
+                        return Ok(());
+                    }
+                    // Last, for the same reason as in `receive_messages`.
+                    if unpublished.insert(manifest.prekey_id) {
+                        self.unpublish_prekey(manifest.prekey_id).await;
+                    }
+                    Ok(())
                 }
-                if in_pinned_set
-                    && self.rotation_chain_enabled
-                    && crate::rotation_chain::rotation_manifest_revoked(
-                        &self.reader,
-                        &listed,
-                        &claim.sender_spk,
-                    )
-                    .await?
-                {
-                    continue;
-                }
-                if self
-                    .replay_cache
-                    .has_seen(&claim.sender_spk, &claim.msg_id)?
-                {
-                    continue;
-                }
-                let Some(manifest) = self
-                    .lookup_manifest_for_claim(&claim, &claim.sender_mailbox_domain)
-                    .await?
-                else {
-                    continue;
-                };
-                if manifest.is_expired(Some(now)) {
-                    continue;
-                }
-                let Some(decoded) = self
-                    .fetch_and_decrypt(&manifest, &claim.sender_mailbox_domain)
-                    .await
-                else {
-                    continue;
-                };
-                let standing = Standing {
-                    quarantine,
-                    blocked,
-                };
-                if !self.settle(&manifest, decoded, standing, &groups, &mut delivered)? {
-                    continue;
-                }
-                // Last, for the same reason as in `receive_messages`.
-                if unpublished.insert(manifest.prekey_id) {
-                    self.unpublish_prekey(manifest.prekey_id).await;
-                }
+                .await;
+                failures.note(checked);
             }
         }
-        Ok(delivered)
+        Ok(failures.with(delivered))
+    }
+
+    /// The claim RRsets at every slot of `provider_zone`, in slot order.
+    async fn read_claim_slots(&self, provider_zone: &str) -> Result<Vec<SlotAnswer>, ClientError> {
+        let names = (0..=MAX_SLOT)
+            .map(|slot| claim_rrset_name(&self.user_id, slot, provider_zone))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| ClientError::InvalidConfig(format!("claim_rrset_name: {e}")))?;
+        Ok(query_slots(&self.reader, names)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Look up the manifest referenced by `claim` at the sender's
@@ -458,5 +486,41 @@ impl DmpClient {
             return Ok(Some(manifest));
         }
         Ok(None)
+    }
+}
+
+/// The messages a check could not finish with. Each is left unseen, so it
+/// comes again on the next check, and the rest of the check goes on.
+#[derive(Default)]
+pub(crate) struct Failures {
+    count: usize,
+    first: Option<ClientError>,
+}
+
+impl Failures {
+    pub(crate) fn note(&mut self, checked: Result<(), ClientError>) {
+        if let Err(e) = checked {
+            tracing::warn!(error = %e, "a message could not be checked");
+            self.count += 1;
+            self.first.get_or_insert(e);
+        }
+    }
+
+    pub(crate) fn with(self, messages: Vec<InboxMessage>) -> Received {
+        Received {
+            messages,
+            unchecked: self.count,
+            error: self.first,
+        }
+    }
+}
+
+/// The opened messages, for a caller that takes only messages. They are
+/// already marked as seen, so they are returned even when others could not
+/// be checked. Only a check that opened nothing returns the error.
+pub(crate) fn keep_opened(received: Received) -> Result<Vec<InboxMessage>, ClientError> {
+    match received.error {
+        Some(e) if received.messages.is_empty() => Err(e),
+        _ => Ok(received.messages),
     }
 }

@@ -6,6 +6,7 @@
 //! decrypts the plaintext, and the second call sees the replay cache
 //! drop the same message.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -769,6 +770,189 @@ async fn receive_via_claim_quarantines_unpinned_sender() {
         "claim path must quarantine un-pinned senders; got {pending:?}",
     );
     assert_eq!(pending[0].payload, b"first contact via claim");
+}
+
+/// A claim whose manifest cannot be looked up after others were opened: the
+/// opened ones still reach the caller. They are marked as seen when opened,
+/// so losing them here would lose them for good (#31).
+#[tokio::test]
+async fn a_failed_claim_lookup_keeps_the_messages_already_opened() {
+    one_claim_lookup_fails(SlotThatFails::Last).await;
+}
+
+/// A claim whose manifest cannot be looked up before others: the check goes
+/// on to the rest instead of stopping there.
+#[tokio::test]
+async fn a_failed_claim_lookup_skips_only_that_claim() {
+    one_claim_lookup_fails(SlotThatFails::First).await;
+}
+
+/// Claims are read in slot order.
+enum SlotThatFails {
+    First,
+    Last,
+}
+
+/// Sends messages until they sit in at least two slots, makes the manifest
+/// lookup of one slot fail, and checks that one check returns every other
+/// message and the next check returns the skipped ones.
+async fn one_claim_lookup_fails(which: SlotThatFails) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use dnsmesh_net::NetError;
+
+    /// Fails lookups of one name while `failing` is set.
+    struct OneNameFails {
+        store: Arc<InMemoryDnsStore>,
+        name: Mutex<String>,
+        failing: AtomicBool,
+    }
+
+    #[async_trait]
+    impl DnsRecordReader for OneNameFails {
+        async fn query_txt_record(&self, name: &str) -> Result<Option<Vec<String>>, NetError> {
+            if self.failing.load(Ordering::SeqCst) && *self.name.lock().unwrap() == name {
+                return Err(NetError::Transport(format!("synthetic failure for {name}")));
+            }
+            self.store.query_txt_record(name).await
+        }
+    }
+
+    let store = Arc::new(InMemoryDnsStore::new());
+    let reader = Arc::new(OneNameFails {
+        store: store.clone(),
+        name: Mutex::new(String::new()),
+        failing: AtomicBool::new(false),
+    });
+    let alice = make_client("alice-cfl", store.clone()).await;
+    let bob = DmpClient::new(DmpClientConfig {
+        username: "bob-cfl".to_string(),
+        passphrase: "passphrase-for-bob-cfl".to_string(),
+        domain: "mesh.local".to_string(),
+        kdf_salt: Some(salt("bob-cfl")),
+        db_path: None,
+        writer: store.clone(),
+        reader: reader.clone(),
+        rotation_chain_enabled: false,
+    })
+    .await
+    .unwrap();
+    alice.publish_identity(false).await.unwrap();
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(40, 3600).await.unwrap();
+    let bob_contact = alice.fetch_identity("bob-cfl@mesh.local").await.unwrap();
+    let alice_contact = bob.fetch_identity("alice-cfl@mesh.local").await.unwrap();
+    alice.add_contact(bob_contact.clone()).await.unwrap();
+    bob.add_contact(alice_contact).await.unwrap();
+
+    // Send until two messages sit in different slots.
+    let provider_zone = "provider.example.com";
+    let mut sent: Vec<(u32, Vec<u8>)> = Vec::new();
+    while sent
+        .iter()
+        .map(|(slot, _)| *slot)
+        .collect::<HashSet<_>>()
+        .len()
+        < 2
+    {
+        assert!(sent.len() < 30, "thirty messages all landed in one slot");
+        let body = format!("message {}", sent.len()).into_bytes();
+        let out = alice
+            .send_message_with_claim("bob-cfl", &body, &[provider_zone])
+            .await
+            .unwrap();
+        sent.push((slot_for_msg_id(&out.msg_id), body));
+    }
+    let slots = sent.iter().map(|(slot, _)| *slot);
+    let failing_slot = match which {
+        SlotThatFails::First => slots.min(),
+        SlotThatFails::Last => slots.max(),
+    }
+    .unwrap();
+    let recipient_id = derive_user_id(&bob_contact.x25519_pk);
+    *reader.name.lock().unwrap() = slot_domain(&recipient_id, failing_slot, "mesh.local");
+    reader.failing.store(true, Ordering::SeqCst);
+
+    let first = bob
+        .receive_via_claim_reporting(provider_zone)
+        .await
+        .unwrap();
+    assert!(first.error.is_some(), "the failed lookup was not reported");
+    assert!(first.unchecked > 0);
+    let opened: HashSet<Vec<u8>> = first.messages.into_iter().map(|m| m.plaintext).collect();
+    let expected: HashSet<Vec<u8>> = sent
+        .iter()
+        .filter(|(slot, _)| *slot != failing_slot)
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(opened, expected);
+
+    // The skipped claim was not marked as seen, so it comes on the next pass.
+    reader.failing.store(false, Ordering::SeqCst);
+    let second = bob.receive_via_claim(provider_zone).await.unwrap();
+    let retried: HashSet<Vec<u8>> = second.into_iter().map(|m| m.plaintext).collect();
+    let skipped: HashSet<Vec<u8>> = sent
+        .iter()
+        .filter(|(slot, _)| *slot == failing_slot)
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert_eq!(retried, skipped);
+}
+
+/// When nothing has been opened, a failed lookup is still an error, so the
+/// caller can tell "nothing arrived" from "could not look".
+#[tokio::test]
+async fn a_failed_claim_lookup_with_nothing_opened_is_an_error() {
+    use async_trait::async_trait;
+    use dnsmesh_net::NetError;
+
+    struct SlotsFail {
+        store: Arc<InMemoryDnsStore>,
+    }
+
+    #[async_trait]
+    impl DnsRecordReader for SlotsFail {
+        async fn query_txt_record(&self, name: &str) -> Result<Option<Vec<String>>, NetError> {
+            if name.starts_with("slot-") {
+                return Err(NetError::Transport(format!("synthetic failure for {name}")));
+            }
+            self.store.query_txt_record(name).await
+        }
+    }
+
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-cfe", store.clone()).await;
+    let bob = DmpClient::new(DmpClientConfig {
+        username: "bob-cfe".to_string(),
+        passphrase: "passphrase-for-bob-cfe".to_string(),
+        domain: "mesh.local".to_string(),
+        kdf_salt: Some(salt("bob-cfe")),
+        db_path: None,
+        writer: store.clone(),
+        reader: Arc::new(SlotsFail {
+            store: store.clone(),
+        }),
+        rotation_chain_enabled: false,
+    })
+    .await
+    .unwrap();
+    alice.publish_identity(false).await.unwrap();
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(5, 3600).await.unwrap();
+    let bob_contact = alice.fetch_identity("bob-cfe@mesh.local").await.unwrap();
+    let alice_contact = bob.fetch_identity("alice-cfe@mesh.local").await.unwrap();
+    alice.add_contact(bob_contact).await.unwrap();
+    bob.add_contact(alice_contact).await.unwrap();
+    alice
+        .send_message_with_claim("bob-cfe", b"unreachable", &["provider.example.com"])
+        .await
+        .unwrap();
+
+    let result = bob.receive_via_claim("provider.example.com").await;
+    assert!(result.is_err(), "got {result:?}");
 }
 
 #[tokio::test]
@@ -1927,4 +2111,194 @@ async fn quitting_while_a_prekey_is_unpublished_keeps_the_intro() {
     let waiting = bob.list_intros().await.unwrap();
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].payload, b"hello stranger");
+}
+
+/// A client whose store is a file, and a second connection to that file the
+/// test can use to make the store fail.
+async fn client_on_disk(
+    name: &str,
+    store: Arc<InMemoryDnsStore>,
+    dir: &tempfile::TempDir,
+) -> (DmpClient, dnsmesh_storage::OpenedDb) {
+    let passphrase = format!("passphrase-for-{name}");
+    let path = dir.path().join(format!("{name}.sqlite"));
+    let client = DmpClient::new(DmpClientConfig {
+        username: name.to_string(),
+        passphrase: passphrase.clone(),
+        domain: "mesh.local".to_string(),
+        kdf_salt: Some(salt(name)),
+        db_path: Some(path.clone()),
+        writer: store.clone(),
+        reader: store,
+        rotation_chain_enabled: false,
+    })
+    .await
+    .unwrap();
+    let key =
+        dnsmesh_core::crypto::DmpCrypto::from_passphrase(&passphrase, Some(salt(name).as_slice()))
+            .unwrap()
+            .derive_storage_key();
+    let side = dnsmesh_storage::OpenedDb::open(&path, key.as_ref()).unwrap();
+    (client, side)
+}
+
+/// Makes every insert into `table` fail once it holds `rows` rows. The
+/// error is an integer overflow, not a constraint, so nothing reads it as a
+/// duplicate.
+fn fail_inserts(side: &dnsmesh_storage::OpenedDb, table: &str, rows: u32) {
+    side.connection()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_{table} BEFORE INSERT ON {table} \
+             WHEN (SELECT count(*) FROM {table}) >= {rows} \
+             BEGIN SELECT abs(-9223372036854775808); END;"
+        ))
+        .unwrap();
+}
+
+fn stop_failing(side: &dnsmesh_storage::OpenedDb, table: &str) {
+    side.connection()
+        .execute_batch(&format!("DROP TRIGGER fail_{table};"))
+        .unwrap();
+}
+
+/// A store failure on the second message of a check: the first, already
+/// marked as seen, still reaches the caller, and the second comes on the
+/// next check (#31).
+#[tokio::test]
+async fn a_store_failure_keeps_the_messages_already_opened() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-sf", store.clone()).await;
+    let (bob, side) = client_on_disk("bob-sf", store.clone(), &dir).await;
+    alice.publish_identity(false).await.unwrap();
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(5, 3600).await.unwrap();
+    let bob_contact = alice.fetch_identity("bob-sf@mesh.local").await.unwrap();
+    let alice_contact = bob.fetch_identity("alice-sf@mesh.local").await.unwrap();
+    alice.add_contact(bob_contact).await.unwrap();
+    bob.add_contact(alice_contact).await.unwrap();
+    alice.send_message("bob-sf", b"one").await.unwrap();
+    alice.send_message("bob-sf", b"two").await.unwrap();
+
+    fail_inserts(&side, "replay_cache", 1);
+    let first = bob.receive_messages().await.unwrap();
+    assert_eq!(first.len(), 1, "{first:?}");
+
+    stop_failing(&side, "replay_cache");
+    let second = bob.receive_messages().await.unwrap();
+    let mut all: Vec<Vec<u8>> = first
+        .into_iter()
+        .chain(second)
+        .map(|m| m.plaintext)
+        .collect();
+    all.sort();
+    assert_eq!(all, [b"one".to_vec(), b"two".to_vec()]);
+}
+
+/// A store failure before anything is opened is still an error.
+#[tokio::test]
+async fn a_store_failure_with_nothing_opened_is_an_error() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-sf0", store.clone()).await;
+    let (bob, side) = client_on_disk("bob-sf0", store.clone(), &dir).await;
+    alice.publish_identity(false).await.unwrap();
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(5, 3600).await.unwrap();
+    let bob_contact = alice.fetch_identity("bob-sf0@mesh.local").await.unwrap();
+    let alice_contact = bob.fetch_identity("alice-sf0@mesh.local").await.unwrap();
+    alice.add_contact(bob_contact).await.unwrap();
+    bob.add_contact(alice_contact).await.unwrap();
+    alice.send_message("bob-sf0", b"one").await.unwrap();
+
+    fail_inserts(&side, "replay_cache", 0);
+    assert!(bob.receive_messages().await.is_err());
+    stop_failing(&side, "replay_cache");
+    let inbox = bob.receive_messages().await.unwrap();
+    assert_eq!(inbox.len(), 1);
+}
+
+/// An introduction that cannot be queued is not marked as seen, so the next
+/// check queues it.
+#[tokio::test]
+async fn an_introduction_that_cannot_be_queued_comes_again() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-iq", store.clone()).await;
+    let carol = make_client("carol-iq", store.clone()).await;
+    let (bob, side) = client_on_disk("bob-iq", store.clone(), &dir).await;
+    alice.publish_identity(false).await.unwrap();
+    carol.publish_identity(false).await.unwrap();
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(5, 3600).await.unwrap();
+    let bob_contact = alice.fetch_identity("bob-iq@mesh.local").await.unwrap();
+    alice.add_contact(bob_contact).await.unwrap();
+    // Bob pins carol only, so alice is someone he does not know.
+    let carol_contact = bob.fetch_identity("carol-iq@mesh.local").await.unwrap();
+    bob.add_contact(carol_contact).await.unwrap();
+    alice.send_message("bob-iq", b"hello bob").await.unwrap();
+
+    fail_inserts(&side, "intro_queue", 0);
+    assert!(bob.receive_messages().await.is_err());
+    assert!(bob.list_intros().await.unwrap().is_empty());
+
+    stop_failing(&side, "intro_queue");
+    assert!(bob.receive_messages().await.unwrap().is_empty());
+    let pending = bob.list_intros().await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].payload, b"hello bob");
+}
+
+/// The store refuses everything from one sender, on every check. The
+/// caller is told, and everyone else's messages still arrive, also the
+/// ones read after the failing one.
+#[tokio::test]
+async fn a_store_failure_for_one_sender_is_reported_with_the_rest() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-rp", store.clone()).await;
+    let carol = make_client("carol-rp", store.clone()).await;
+    let (bob, side) = client_on_disk("bob-rp", store.clone(), &dir).await;
+    for c in [&alice, &carol, &bob] {
+        c.publish_identity(false).await.unwrap();
+    }
+    bob.refresh_prekeys(40, 3600).await.unwrap();
+    for c in [&alice, &carol] {
+        let contact = c.fetch_identity("bob-rp@mesh.local").await.unwrap();
+        c.add_contact(contact).await.unwrap();
+    }
+    // Bob pins carol only: alice's messages go to the intro queue.
+    let contact = bob.fetch_identity("carol-rp@mesh.local").await.unwrap();
+    bob.add_contact(contact).await.unwrap();
+
+    // Slots are read in order. Make one of carol's messages sit in a later
+    // slot than one of alice's.
+    let first_alice = slot_for_msg_id(&alice.send_message("bob-rp", b"from alice").await.unwrap());
+    let mut from_carol: Vec<Vec<u8>> = Vec::new();
+    let mut later = false;
+    while !later {
+        assert!(from_carol.len() < 30);
+        let body = format!("from carol {}", from_carol.len()).into_bytes();
+        let id = carol.send_message("bob-rp", &body).await.unwrap();
+        later = slot_for_msg_id(&id) > first_alice;
+        from_carol.push(body);
+    }
+
+    fail_inserts(&side, "intro_queue", 0);
+    for _ in 0..2 {
+        let got = bob.receive_messages_reporting().await.unwrap();
+        assert!(got.error.is_some(), "the failure was not reported");
+        assert_eq!(got.unchecked, 1);
+        let mut bodies: Vec<Vec<u8>> = got.messages.into_iter().map(|m| m.plaintext).collect();
+        bodies.sort();
+        let mut want = from_carol.clone();
+        want.sort();
+        assert_eq!(bodies, want);
+        // The next check finds carol's as seen and alice's still failing.
+        from_carol.clear();
+    }
+    stop_failing(&side, "intro_queue");
+    let got = bob.receive_messages_reporting().await.unwrap();
+    assert!(got.error.is_none());
+    assert_eq!(bob.list_intros().await.unwrap().len(), 1);
 }
