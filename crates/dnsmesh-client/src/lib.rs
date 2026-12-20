@@ -30,7 +30,7 @@ pub use groups::{
     GroupSendOptions,
 };
 pub use intro::DeliveredIntro;
-pub use receive::InboxMessage;
+pub use receive::{InboxMessage, Received};
 pub use rotate::{
     RotateOutcome, RotateReason, DEFAULT_ROTATION_EXP_SECONDS, DEFAULT_ROTATION_TTL_SECONDS,
 };

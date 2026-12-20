@@ -41,7 +41,7 @@ use dnsmesh_storage::{NewIntro, StoredGroup};
 use futures_util::stream::{self, StreamExt};
 
 use crate::addressing::{chunk_domain, msg_key, slot_domain, SLOT_COUNT};
-use crate::claim::keep_opened;
+use crate::claim::{keep_opened, Failures};
 use crate::client::DmpClient;
 use crate::contacts::Contact;
 use crate::error::ClientError;
@@ -135,6 +135,22 @@ pub(crate) fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// What a check found, with any message it could not check.
+///
+/// A message that could not be checked (a store error, a lookup that
+/// failed) is left unseen and comes again on the next check. `error` is the
+/// first such failure, for the caller to show, e.g. "some messages could not
+/// be checked: <error>".
+#[derive(Debug, Default)]
+pub struct Received {
+    /// The messages opened, already marked as seen: the caller must keep them.
+    pub messages: Vec<InboxMessage>,
+    /// How many messages could not be checked.
+    pub unchecked: usize,
+    /// The first reason a message could not be checked.
+    pub error: Option<ClientError>,
+}
+
 impl DmpClient {
     /// Pull every reassembled, signature-verified message addressed to
     /// this client out of its 10 mailbox slots.
@@ -157,6 +173,13 @@ impl DmpClient {
     /// forward-secrecy property: once it is deleted, a compromise of the
     /// long-term key cannot recover this message.
     pub async fn receive_messages(&self) -> Result<Vec<InboxMessage>, ClientError> {
+        keep_opened(self.receive_messages_reporting().await?)
+    }
+
+    /// [`Self::receive_messages`], also saying which messages could not be
+    /// checked, so the caller can show it. The messages returned are marked
+    /// as seen whether or not there is an error.
+    pub async fn receive_messages_reporting(&self) -> Result<Received, ClientError> {
         self.prekeys.cleanup_expired()?;
         // Pinned-contact set drives the TOFU vs. strict-pin decision.
         // Re-built every call so a contact pinned between two
@@ -173,25 +196,25 @@ impl DmpClient {
 
         let mut results: Vec<InboxMessage> = Vec::new();
         let mut unpublished: HashSet<u32> = HashSet::new();
+        let mut failures = Failures::default();
         let now = unix_now();
 
-        // A message is marked as seen when it is opened, so an error part way
-        // through must not take the ones already opened with it.
-        let outcome: Result<(), ClientError> = async {
-            for (zone, slots) in zones.iter().zip(answers.chunks(SLOT_COUNT as usize)) {
-                for records in slots.iter().flatten() {
-                    for record in records {
+        for (zone, slots) in zones.iter().zip(answers.chunks(SLOT_COUNT as usize)) {
+            for records in slots.iter().flatten() {
+                for record in records {
+                    // One message failing leaves it unseen and does not stop the rest.
+                    let checked: Result<(), ClientError> = async {
                         let Some((manifest, _sig)) = SlotManifest::parse_and_verify(record) else {
-                            continue;
+                            return Ok(());
                         };
                         // Cross-check the manifest is actually for us. A signed
                         // manifest under our slot label that names a different
                         // recipient is malformed (or hostile); drop it.
                         if manifest.recipient_id != self.user_id {
-                            continue;
+                            return Ok(());
                         }
                         if manifest.is_expired(Some(now)) {
-                            continue;
+                            return Ok(());
                         }
                         let in_pinned_set = pinned.contains(&manifest.sender_spk);
                         // Rotation-chain check: when a manifest is signed
@@ -221,7 +244,7 @@ impl DmpClient {
                             && !rotation_accepted
                             && self.intro_queue.is_blocked(&manifest.sender_spk)?;
                         if quarantine && blocked && !group_peers.contains(&manifest.sender_spk) {
-                            continue;
+                            return Ok(());
                         }
                         // Rotation-revocation cross-check: a manifest
                         // signed by a pinned key that the same subject has
@@ -237,7 +260,7 @@ impl DmpClient {
                             )
                             .await?
                         {
-                            continue;
+                            return Ok(());
                         }
                         // has_seen + record around the decrypt work means a
                         // transient DNS miss during chunk fetch doesn't
@@ -256,17 +279,17 @@ impl DmpClient {
                             .replay_cache
                             .has_seen(&manifest.sender_spk, &manifest.msg_id)?
                         {
-                            continue;
+                            return Ok(());
                         }
                         let Some(decoded) = self.fetch_and_decrypt(&manifest, zone).await else {
-                            continue;
+                            return Ok(());
                         };
                         let standing = Standing {
                             quarantine,
                             blocked,
                         };
                         if !self.settle(&manifest, decoded, standing, &groups, &mut results)? {
-                            continue;
+                            return Ok(());
                         }
                         // Last, because it waits on the network. The message is
                         // already marked as seen, so an introduction must be in
@@ -275,15 +298,12 @@ impl DmpClient {
                         if unpublished.insert(manifest.prekey_id) {
                             self.unpublish_prekey(manifest.prekey_id).await;
                         }
+                        Ok(())
                     }
+                    .await;
+                    failures.note(checked);
                 }
             }
-            Ok(())
-        }
-        .await;
-        if let Err(e) = outcome {
-            // Group messages stay stored for the next check.
-            return keep_opened(results, Some(e));
         }
 
         // Nothing below may wait on the network: what is taken is gone.
@@ -292,7 +312,7 @@ impl DmpClient {
             // They stay stored. What is in `results` does not.
             Err(e) => tracing::warn!(error = %e, "group messages could not be read"),
         }
-        Ok(results)
+        Ok(failures.with(results))
     }
 
     /// Look at our mailbox on every server that may hold mail for us. The

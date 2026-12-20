@@ -875,8 +875,13 @@ async fn one_claim_lookup_fails(which: SlotThatFails) {
     *reader.name.lock().unwrap() = slot_domain(&recipient_id, failing_slot, "mesh.local");
     reader.failing.store(true, Ordering::SeqCst);
 
-    let first = bob.receive_via_claim(provider_zone).await.unwrap();
-    let opened: HashSet<Vec<u8>> = first.into_iter().map(|m| m.plaintext).collect();
+    let first = bob
+        .receive_via_claim_reporting(provider_zone)
+        .await
+        .unwrap();
+    assert!(first.error.is_some(), "the failed lookup was not reported");
+    assert!(first.unchecked > 0);
+    let opened: HashSet<Vec<u8>> = first.messages.into_iter().map(|m| m.plaintext).collect();
     let expected: HashSet<Vec<u8>> = sent
         .iter()
         .filter(|(slot, _)| *slot != failing_slot)
@@ -2242,4 +2247,58 @@ async fn an_introduction_that_cannot_be_queued_comes_again() {
     let pending = bob.list_intros().await.unwrap();
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0].payload, b"hello bob");
+}
+
+/// The store refuses everything from one sender, on every check. The
+/// caller is told, and everyone else's messages still arrive, also the
+/// ones read after the failing one.
+#[tokio::test]
+async fn a_store_failure_for_one_sender_is_reported_with_the_rest() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-rp", store.clone()).await;
+    let carol = make_client("carol-rp", store.clone()).await;
+    let (bob, side) = client_on_disk("bob-rp", store.clone(), &dir).await;
+    for c in [&alice, &carol, &bob] {
+        c.publish_identity(false).await.unwrap();
+    }
+    bob.refresh_prekeys(40, 3600).await.unwrap();
+    for c in [&alice, &carol] {
+        let contact = c.fetch_identity("bob-rp@mesh.local").await.unwrap();
+        c.add_contact(contact).await.unwrap();
+    }
+    // Bob pins carol only: alice's messages go to the intro queue.
+    let contact = bob.fetch_identity("carol-rp@mesh.local").await.unwrap();
+    bob.add_contact(contact).await.unwrap();
+
+    // Slots are read in order. Make one of carol's messages sit in a later
+    // slot than one of alice's.
+    let first_alice = slot_for_msg_id(&alice.send_message("bob-rp", b"from alice").await.unwrap());
+    let mut from_carol: Vec<Vec<u8>> = Vec::new();
+    let mut later = false;
+    while !later {
+        assert!(from_carol.len() < 30);
+        let body = format!("from carol {}", from_carol.len()).into_bytes();
+        let id = carol.send_message("bob-rp", &body).await.unwrap();
+        later = slot_for_msg_id(&id) > first_alice;
+        from_carol.push(body);
+    }
+
+    fail_inserts(&side, "intro_queue", 0);
+    for _ in 0..2 {
+        let got = bob.receive_messages_reporting().await.unwrap();
+        assert!(got.error.is_some(), "the failure was not reported");
+        assert_eq!(got.unchecked, 1);
+        let mut bodies: Vec<Vec<u8>> = got.messages.into_iter().map(|m| m.plaintext).collect();
+        bodies.sort();
+        let mut want = from_carol.clone();
+        want.sort();
+        assert_eq!(bodies, want);
+        // The next check finds carol's as seen and alice's still failing.
+        from_carol.clear();
+    }
+    stop_failing(&side, "intro_queue");
+    let got = bob.receive_messages_reporting().await.unwrap();
+    assert!(got.error.is_none());
+    assert_eq!(bob.list_intros().await.unwrap().len(), 1);
 }

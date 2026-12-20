@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use dnsmesh_client::{DmpClient, GroupState, InboxMessage};
+use dnsmesh_client::{DmpClient, GroupState, InboxMessage, Received};
 use tokio::time::sleep;
 
 use crate::cli::RecvArgs;
@@ -57,24 +57,26 @@ async fn poll_once(
     let invites = open_invites(client)?;
     // Handed out before asking another server, because it comes only once.
     let inbox = client
-        .receive_messages()
+        .receive_messages_reporting()
         .await
         .context("polling mailbox slots")?;
-    hand_out(client, maildir_root, &inbox).await?;
-    let mut shown = inbox.len();
+    hand_out(client, maildir_root, &inbox.messages).await?;
+    let mut shown = inbox.messages.len();
+    let mut unchecked = report_unchecked(&inbox);
     // Each `--claim-via` provider zone gets its own sweep through the
     // claim path. Replay-cache + intro-queue routing are shared, so
     // double-discovery (one zone publishes for the same message twice,
     // or own-zone walk also picks it up) deduplicates cleanly.
     for zone in claim_via {
         let from_claims = client
-            .receive_via_claim(zone)
+            .receive_via_claim_reporting(zone)
             .await
             .with_context(|| format!("polling claim provider zone {zone}"))?;
-        hand_out(client, maildir_root, &from_claims).await?;
-        shown += from_claims.len();
+        hand_out(client, maildir_root, &from_claims.messages).await?;
+        shown += from_claims.messages.len();
+        unchecked += report_unchecked(&from_claims);
     }
-    if shown == 0 && maildir_root.is_none() {
+    if shown == 0 && unchecked == 0 && maildir_root.is_none() {
         println!("(no new messages)");
     }
     for (id, invite) in open_invites(client)? {
@@ -87,6 +89,18 @@ async fn poll_once(
         group::sync(client, claim_via).await;
     }
     Ok(())
+}
+
+/// Say on stderr that some messages could not be checked. They stay unread
+/// and come again on the next check.
+fn report_unchecked(received: &Received) -> usize {
+    if let Some(e) = &received.error {
+        eprintln!(
+            "some messages could not be checked ({}), they come again next time: {e}",
+            received.unchecked
+        );
+    }
+    received.unchecked
 }
 
 fn open_invites(client: &DmpClient) -> Result<BTreeMap<[u8; 16], String>> {

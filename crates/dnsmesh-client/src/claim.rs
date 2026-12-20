@@ -40,7 +40,7 @@ use crate::addressing::{
 };
 use crate::client::DmpClient;
 use crate::error::ClientError;
-use crate::receive::{query_slots, InboxMessage, SlotAnswer, Standing};
+use crate::receive::{query_slots, InboxMessage, Received, SlotAnswer, Standing};
 
 /// Acceptable clock skew when verifying inbound claim freshness. Matches
 /// the Python default in `dmp/core/claim.py` (60 seconds).
@@ -323,6 +323,16 @@ impl DmpClient {
         &self,
         provider_zone: &str,
     ) -> Result<Vec<InboxMessage>, ClientError> {
+        keep_opened(self.receive_via_claim_reporting(provider_zone).await?)
+    }
+
+    /// [`Self::receive_via_claim`], also saying which messages could not be
+    /// checked, so the caller can show it. The messages returned are marked
+    /// as seen whether or not there is an error.
+    pub async fn receive_via_claim_reporting(
+        &self,
+        provider_zone: &str,
+    ) -> Result<Received, ClientError> {
         if provider_zone.is_empty() {
             return Err(ClientError::InvalidConfig(
                 "receive_via_claim: provider_zone must not be empty".to_string(),
@@ -341,26 +351,23 @@ impl DmpClient {
         let now = unix_now();
         let mut delivered: Vec<InboxMessage> = Vec::new();
         let mut unpublished: HashSet<u32> = HashSet::new();
-        // A claim whose manifest could not be looked up. It is not marked as
-        // seen, so the next check tries it again.
-        let mut skipped: Option<ClientError> = None;
+        let mut failures = Failures::default();
 
-        // Every message in `delivered` is already marked as seen, so an error
-        // part way through must not take them with it.
-        let outcome: Result<(), ClientError> = async {
-            for (slot, records) in (0..=MAX_SLOT).zip(answers) {
-                for record in &records.unwrap_or_default() {
+        for (slot, records) in (0..=MAX_SLOT).zip(answers) {
+            for record in &records.unwrap_or_default() {
+                // One message failing leaves it unseen and does not stop the rest.
+                let checked: Result<(), ClientError> = async {
                     let Some(claim) =
                         ClaimRecord::parse_and_verify(record, Some(now), CLAIM_TS_SKEW_SECONDS)
                     else {
-                        continue;
+                        return Ok(());
                     };
                     // Embedded slot in the claim must match the slot label
                     // it was published at — otherwise we'd be willing to
                     // honor a record that happened to land under a wrong
                     // label.
                     if claim.slot != slot {
-                        continue;
+                        return Ok(());
                     }
                     let in_pinned_set = pinned.contains(&claim.sender_spk);
                     let rotation_accepted =
@@ -379,7 +386,7 @@ impl DmpClient {
                         && !rotation_accepted
                         && self.intro_queue.is_blocked(&claim.sender_spk)?;
                     if quarantine && blocked && !group_peers.contains(&claim.sender_spk) {
-                        continue;
+                        return Ok(());
                     }
                     if in_pinned_set
                         && self.rotation_chain_enabled
@@ -390,47 +397,47 @@ impl DmpClient {
                         )
                         .await?
                     {
-                        continue;
+                        return Ok(());
                     }
                     if self
                         .replay_cache
                         .has_seen(&claim.sender_spk, &claim.msg_id)?
                     {
-                        continue;
+                        return Ok(());
                     }
                     let found = self
                         .lookup_manifest_for_claim(&claim, &claim.sender_mailbox_domain)
                         .await;
-                    let Some(manifest) = skip_failed_lookup(found, &mut skipped) else {
-                        continue;
+                    let Some(manifest) = found? else {
+                        return Ok(());
                     };
                     if manifest.is_expired(Some(now)) {
-                        continue;
+                        return Ok(());
                     }
                     let Some(decoded) = self
                         .fetch_and_decrypt(&manifest, &claim.sender_mailbox_domain)
                         .await
                     else {
-                        continue;
+                        return Ok(());
                     };
                     let standing = Standing {
                         quarantine,
                         blocked,
                     };
                     if !self.settle(&manifest, decoded, standing, &groups, &mut delivered)? {
-                        continue;
+                        return Ok(());
                     }
                     // Last, for the same reason as in `receive_messages`.
                     if unpublished.insert(manifest.prekey_id) {
                         self.unpublish_prekey(manifest.prekey_id).await;
                     }
+                    Ok(())
                 }
+                .await;
+                failures.note(checked);
             }
-            Ok(())
         }
-        .await;
-
-        keep_opened(delivered, outcome.err().or(skipped))
+        Ok(failures.with(delivered))
     }
 
     /// The claim RRsets at every slot of `provider_zone`, in slot order.
@@ -482,36 +489,38 @@ impl DmpClient {
     }
 }
 
-/// The manifest a claim lookup found. A failed lookup is logged and kept in
-/// `skipped`, and the claim is passed over: it is not marked as seen, so the
-/// next check tries it again.
-fn skip_failed_lookup(
-    found: Result<Option<SlotManifest>, ClientError>,
-    skipped: &mut Option<ClientError>,
-) -> Option<SlotManifest> {
-    match found {
-        Ok(manifest) => manifest,
-        Err(e) => {
-            tracing::warn!(error = %e, "a claimed message could not be looked up");
-            skipped.get_or_insert(e);
-            None
+/// The messages a check could not finish with. Each is left unseen, so it
+/// comes again on the next check, and the rest of the check goes on.
+#[derive(Default)]
+pub(crate) struct Failures {
+    count: usize,
+    first: Option<ClientError>,
+}
+
+impl Failures {
+    pub(crate) fn note(&mut self, checked: Result<(), ClientError>) {
+        if let Err(e) = checked {
+            tracing::warn!(error = %e, "a message could not be checked");
+            self.count += 1;
+            self.first.get_or_insert(e);
+        }
+    }
+
+    pub(crate) fn with(self, messages: Vec<InboxMessage>) -> Received {
+        Received {
+            messages,
+            unchecked: self.count,
+            error: self.first,
         }
     }
 }
 
-/// What a check returns when it met `error`. Every message in `delivered`
-/// is already marked as seen, so it is returned and the error only logged.
-/// The error is returned only when no opened message would go with it.
-pub(crate) fn keep_opened(
-    delivered: Vec<InboxMessage>,
-    error: Option<ClientError>,
-) -> Result<Vec<InboxMessage>, ClientError> {
-    match error {
-        Some(e) if delivered.is_empty() => Err(e),
-        Some(e) => {
-            tracing::warn!(error = %e, kept = delivered.len(), "check ended early");
-            Ok(delivered)
-        }
-        None => Ok(delivered),
+/// The opened messages, for a caller that takes only messages. They are
+/// already marked as seen, so they are returned even when others could not
+/// be checked. Only a check that opened nothing returns the error.
+pub(crate) fn keep_opened(received: Received) -> Result<Vec<InboxMessage>, ClientError> {
+    match received.error {
+        Some(e) if received.messages.is_empty() => Err(e),
+        _ => Ok(received.messages),
     }
 }
