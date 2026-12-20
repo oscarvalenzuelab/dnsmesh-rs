@@ -45,6 +45,8 @@ hex = "0.4"
 # Cloudflare-publisher tests fake the API server with wiremock so
 # tests don't touch the real Cloudflare endpoint.
 wiremock = "0.6"
+# Reads what the publisher logs.
+tracing-subscriber = "0.3"
 
 [lints]
 workspace = true

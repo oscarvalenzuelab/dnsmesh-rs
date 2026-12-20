@@ -124,6 +124,8 @@ pub struct CloudflarePublisher {
     publish_lock: tokio::sync::Mutex<()>,
     /// The owner's tag in record comments, from [`CloudflarePublisherConfig::owner`].
     owner_tag: Option<String>,
+    /// Set once the missing owner has been logged.
+    told_unowned: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for CloudflarePublisher {
@@ -214,6 +216,7 @@ impl CloudflarePublisher {
             headers,
             publish_lock: tokio::sync::Mutex::new(()),
             owner_tag,
+            told_unowned: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -344,6 +347,16 @@ impl DnsRecordWriter for CloudflarePublisher {
         // accepts.
         let now = unix_now();
         let end = now.saturating_add(u64::from(ttl_seconds));
+        if self.owner_tag.is_none()
+            && !self
+                .told_unowned
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(
+                "cloudflare publisher has no owner, so pruning is off: records left by \
+                 ended messages stay in the zone"
+            );
+        }
         let comment = match &self.owner_tag {
             Some(tag) => format!("{EXPIRY_COMMENT_PREFIX}{end} owner={tag}"),
             None => format!("{EXPIRY_COMMENT_PREFIX}{end}"),
@@ -586,6 +599,58 @@ mod tests {
             .publish_txt_record("alice.example.com", "v=dmp1;…", 300)
             .await
             .unwrap());
+    }
+
+    /// Log lines written while `f` runs on this thread.
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Publishing without an owner prunes nothing, and the operator is told
+    /// so once, not on every publish.
+    #[tokio::test]
+    async fn publishing_without_an_owner_warns_once() {
+        let logs = Logs::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let server = MockServer::start().await;
+        let zone_id = "dddddddddddddddddddddddddddddddd";
+        let base = format!("/client/v4/zones/{zone_id}/dns_records");
+        mount_records(&server, &base, &[]).await;
+        Mock::given(method("POST"))
+            .and(path(&base))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true, "errors": [], "result": { "id": "n" },
+            })))
+            .mount(&server)
+            .await;
+
+        let unowned = CloudflarePublisher::new(config_for(&server, zone_id)).unwrap();
+        let owned =
+            CloudflarePublisher::new(config_for(&server, zone_id).with_owner("alice@example.com"))
+                .unwrap();
+        for publisher in [&owned, &unowned, &unowned, &owned] {
+            assert!(publisher
+                .publish_txt_record("alice.example.com", "v", 300)
+                .await
+                .unwrap());
+        }
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.matches("pruning is off").count(), 1, "{text}");
     }
 
     /// A GET at `base` answering with these `(id, content)` records.
