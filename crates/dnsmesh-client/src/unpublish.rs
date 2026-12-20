@@ -12,9 +12,11 @@
 //! the CLI layer (commands/purge.rs) — keeping that out of the SDK
 //! since "delete my sqlite db" isn't a network operation.
 
-use dnsmesh_core::identity::identity_domain;
-use dnsmesh_core::prekeys::prekey_rrset_name;
-use dnsmesh_core::rotation::rotation_rrset_name_user_identity;
+use dnsmesh_core::identity::{identity_domain, IdentityRecord};
+use dnsmesh_core::manifest::SlotManifest;
+use dnsmesh_core::prekeys::{prekey_rrset_name, Prekey};
+use dnsmesh_core::revocation::RevocationRecord;
+use dnsmesh_core::rotation::{rotation_rrset_name_user_identity, RotationRecord};
 
 use crate::addressing::{slot_domain, SLOT_COUNT};
 use crate::client::DmpClient;
@@ -27,17 +29,19 @@ use crate::error::ClientError;
 /// admin, or wait for the records to TTL out naturally).
 #[derive(Debug, Clone)]
 pub struct UnpublishReport {
-    /// Each entry is `(name, deleted)`. `deleted == true` means the
-    /// writer accepted the DELETE; `false` means the call surfaced
-    /// no-op or the writer rejected. The operator can grep this
-    /// list for `false` to see what's still live.
+    /// Each entry is `(name, deleted)`. `deleted == true` means at
+    /// least one of our records was found at the name and the writer
+    /// accepted every delete; `false` means none of ours was found,
+    /// the name could not be read, or the writer rejected a delete.
+    /// The operator can grep this list for `false` to see what may
+    /// still be live.
     pub deletes: Vec<(String, bool)>,
 }
 
 impl DmpClient {
-    /// Issue DNS UPDATE deletes against every name this client
-    /// published. Returns a per-name success/failure report so the
-    /// operator can see what's actually gone.
+    /// Delete every record this client published, by value. Returns a
+    /// per-name success/failure report so the operator can see what's
+    /// actually gone.
     ///
     /// Names swept (relative to `(self.username, self.domain)`):
     /// - `id-<hash16>.<domain>` — identity record
@@ -45,61 +49,83 @@ impl DmpClient {
     /// - `slot-{0..9}.mb-<hash12>.<domain>` — every mailbox slot
     /// - `rotate.id-<hash16>.<domain>` — rotation/revocation RRset
     ///
+    /// Each name is read and only the values signed by this identity's
+    /// key are deleted, each by value. Other values at the name stay: a
+    /// mailbox slot holds what other people sent us, and a writer such
+    /// as Cloudflare refuses a delete by name alone because it cannot
+    /// tell whose records those are.
+    ///
     /// Chunk records (`chunk-<num>-<key>.<domain>`) are NOT swept —
     /// we don't track the (msg_id, key) pairs locally after the
-    /// initial publish, and a wildcard delete isn't a thing in DNS
-    /// UPDATE. They TTL out at their original publish TTL (24h
-    /// default for routine traffic, often shorter for the chunked
-    /// payloads themselves).
+    /// initial publish. They TTL out at their original publish TTL on
+    /// a node; on Cloudflare they stay until deleted by hand.
     ///
-    /// The writer is called once per name. Failures don't short-
-    /// circuit; we sweep the whole list and report. Mirrors the
-    /// "best-effort cleanup" pattern used elsewhere (unpublish_prekey
-    /// in receive.rs, rotation revocation publish).
+    /// Failures don't short-circuit; we sweep the whole list and
+    /// report. Mirrors the "best-effort cleanup" pattern used elsewhere
+    /// (unpublish_prekey in receive.rs, rotation revocation publish).
     pub async fn unpublish_identity(&self) -> Result<UnpublishReport, ClientError> {
+        let spk = self.crypto.signing_public_key_bytes();
         let mut deletes: Vec<(String, bool)> = Vec::new();
 
         // 1. Identity record.
-        let identity_name = identity_domain(&self.username, &self.domain);
+        let name = identity_domain(&self.username, &self.domain);
         let ok = self
-            .writer
-            .delete_txt_record(&identity_name, None)
-            .await
-            .unwrap_or(false);
-        deletes.push((identity_name, ok));
+            .delete_owned(&name, |v| {
+                IdentityRecord::parse_and_verify(v).is_some_and(|(r, _)| r.ed25519_spk == spk)
+            })
+            .await;
+        deletes.push((name, ok));
 
-        // 2. Prekey RRset (all members).
-        let prekey_name = prekey_rrset_name(&self.username, &self.domain);
+        // 2. Prekey RRset (every prekey we signed).
+        let name = prekey_rrset_name(&self.username, &self.domain);
         let ok = self
-            .writer
-            .delete_txt_record(&prekey_name, None)
-            .await
-            .unwrap_or(false);
-        deletes.push((prekey_name, ok));
+            .delete_owned(&name, |v| Prekey::parse_and_verify(v, &spk).is_some())
+            .await;
+        deletes.push((name, ok));
 
-        // 3. Every mailbox slot. SLOT_COUNT=10; cheap enough to
-        //    issue all 10 deletes unconditionally instead of
-        //    pre-querying which ones have records.
+        // 3. Every mailbox slot: only manifests we sent ourselves.
         for slot in 0..SLOT_COUNT {
-            let slot_name = slot_domain(&self.user_id, slot, &self.domain);
+            let name = slot_domain(&self.user_id, slot, &self.domain);
             let ok = self
-                .writer
-                .delete_txt_record(&slot_name, None)
-                .await
-                .unwrap_or(false);
-            deletes.push((slot_name, ok));
+                .delete_owned(&name, |v| {
+                    SlotManifest::parse_and_verify(v).is_some_and(|(m, _)| m.sender_spk == spk)
+                })
+                .await;
+            deletes.push((name, ok));
         }
 
-        // 4. Rotation / revocation RRset.
-        let rotate_name = rotation_rrset_name_user_identity(&self.username, &self.domain);
+        // 4. Rotation / revocation RRset: records about our key.
+        let name = rotation_rrset_name_user_identity(&self.username, &self.domain);
         let ok = self
-            .writer
-            .delete_txt_record(&rotate_name, None)
-            .await
-            .unwrap_or(false);
-        deletes.push((rotate_name, ok));
+            .delete_owned(&name, |v| {
+                RotationRecord::parse_and_verify(v, None, None, None)
+                    .is_some_and(|r| r.old_spk == spk || r.new_spk == spk)
+                    || RevocationRecord::parse_and_verify(v, None, None, None, None)
+                        .is_some_and(|r| r.revoked_spk == spk)
+            })
+            .await;
+        deletes.push((name, ok));
 
         Ok(UnpublishReport { deletes })
+    }
+
+    /// Delete, by value, each value at `name` that `owned` accepts. `true`
+    /// only when at least one was found and every delete was accepted.
+    async fn delete_owned(&self, name: &str, owned: impl Fn(&str) -> bool) -> bool {
+        let Ok(Some(values)) = self.reader.query_txt_record(name).await else {
+            return false;
+        };
+        let mut found = false;
+        let mut all = true;
+        for value in values.iter().filter(|v| owned(v)) {
+            found = true;
+            all &= self
+                .writer
+                .delete_txt_record(name, Some(value))
+                .await
+                .unwrap_or(false);
+        }
+        found && all
     }
 }
 
@@ -198,5 +224,110 @@ mod tests {
         for (name, ok) in &report.deletes {
             assert!(!*ok, "expected no-op delete for {name} on second sweep");
         }
+    }
+
+    /// A mailbox slot holds what other people sent us. Unpublishing our
+    /// identity must leave their manifests alone.
+    #[tokio::test]
+    async fn unpublish_leaves_other_senders_manifests() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let alice = make_client("alice-unpub-keep", store.clone()).await;
+        let bob = make_client("bob-unpub-keep", store.clone()).await;
+        alice.publish_identity(false).await.unwrap();
+        alice.refresh_prekeys(3, 3600).await.unwrap();
+        bob.publish_identity(false).await.unwrap();
+        let contact = bob
+            .fetch_identity("alice-unpub-keep@mesh.local")
+            .await
+            .unwrap();
+        bob.add_contact(contact).await.unwrap();
+        bob.send_message("alice-unpub-keep", b"for alice")
+            .await
+            .unwrap();
+        let slots: Vec<String> = (0..SLOT_COUNT)
+            .map(|slot| slot_domain(&alice.user_id(), slot, alice.domain()))
+            .collect();
+        let mut before = 0;
+        for name in &slots {
+            before += store
+                .query_txt_record(name)
+                .await
+                .unwrap()
+                .map_or(0, |v| v.len());
+        }
+        assert_eq!(before, 1);
+
+        alice.unpublish_identity().await.unwrap();
+
+        let mut after = 0;
+        for name in &slots {
+            after += store
+                .query_txt_record(name)
+                .await
+                .unwrap()
+                .map_or(0, |v| v.len());
+        }
+        assert_eq!(after, 1, "bob's manifest to alice was deleted");
+        let id_name = identity_domain(alice.username(), alice.domain());
+        assert!(store.query_txt_record(&id_name).await.unwrap().is_none());
+    }
+
+    /// A writer that refuses a delete by name alone, as Cloudflare does.
+    struct RefusesDeleteByName(Arc<InMemoryDnsStore>);
+
+    #[async_trait::async_trait]
+    impl DnsRecordWriter for RefusesDeleteByName {
+        async fn publish_txt_record(
+            &self,
+            name: &str,
+            value: &str,
+            ttl: u32,
+        ) -> Result<bool, dnsmesh_net::NetError> {
+            self.0.publish_txt_record(name, value, ttl).await
+        }
+
+        async fn delete_txt_record(
+            &self,
+            name: &str,
+            value: Option<&str>,
+        ) -> Result<bool, dnsmesh_net::NetError> {
+            if value.is_none() {
+                return Ok(false);
+            }
+            self.0.delete_txt_record(name, value).await
+        }
+    }
+
+    #[tokio::test]
+    async fn unpublish_deletes_by_value() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let alice = DmpClient::new(DmpClientConfig {
+            username: "alice-unpub-val".to_string(),
+            passphrase: "pass-for-alice-unpub-val".to_string(),
+            domain: "mesh.local".to_string(),
+            kdf_salt: Some(salt("alice-unpub-val")),
+            db_path: None,
+            writer: Arc::new(RefusesDeleteByName(store.clone())),
+            reader: store.clone() as Arc<dyn DnsRecordReader>,
+            rotation_chain_enabled: false,
+        })
+        .await
+        .unwrap();
+        alice.publish_identity(false).await.unwrap();
+        alice.refresh_prekeys(3, 3600).await.unwrap();
+
+        let report = alice.unpublish_identity().await.unwrap();
+
+        let id_name = identity_domain(alice.username(), alice.domain());
+        let pk_name = prekey_rrset_name(alice.username(), alice.domain());
+        assert!(store.query_txt_record(&id_name).await.unwrap().is_none());
+        assert!(store.query_txt_record(&pk_name).await.unwrap().is_none());
+        let ok: std::collections::HashMap<&str, bool> = report
+            .deletes
+            .iter()
+            .map(|(n, ok)| (n.as_str(), *ok))
+            .collect();
+        assert!(ok[id_name.as_str()]);
+        assert!(ok[pk_name.as_str()]);
     }
 }

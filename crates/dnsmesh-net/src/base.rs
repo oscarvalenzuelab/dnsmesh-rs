@@ -25,9 +25,11 @@ pub trait DnsRecordWriter: Send + Sync {
 
     /// Delete a TXT record at fully-qualified `name`.
     ///
-    /// Some backends (Route53) require the record value to target an exact RRset;
-    /// others (Cloudflare, BIND UPDATE) delete by name alone. Callers should pass
-    /// `value` when known; backends that don't need it ignore it.
+    /// With `value`, only that value goes. Without one, BIND UPDATE and the
+    /// in-memory store remove every value at the name, and Cloudflare refuses
+    /// with `Ok(false)` because it cannot tell whose records those are. Callers
+    /// should pass `value`: names such as mailbox slots hold other people's
+    /// records too.
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError>;
 }
 

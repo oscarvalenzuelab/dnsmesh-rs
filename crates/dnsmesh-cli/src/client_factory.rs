@@ -138,6 +138,7 @@ pub async fn build_client(cfg: &ResolvedConfig, source: PassphraseSource) -> Res
             cfg.publish.as_ref(),
             cfg.cloudflare.as_ref(),
             saved_tokens.as_deref(),
+            &current_subject,
         )?;
         (reader, writer, configured)
     };
@@ -363,10 +364,21 @@ fn build_reader_from_os() -> Option<ResolverPool> {
     ResolverPool::new(hosts, ResolverPoolConfig::default()).ok()
 }
 
+/// The publisher config for `cf`. The owner lets a publish prune this
+/// identity's ended records and nobody else's.
+fn cloudflare_publisher_config(
+    cf: &CloudflareConfig,
+    token: String,
+    subject: &str,
+) -> CloudflarePublisherConfig {
+    CloudflarePublisherConfig::new(cf.zone_id.clone(), token).with_owner(subject)
+}
+
 fn build_writer(
     publish: Option<&PublishConfig>,
     cloudflare: Option<&CloudflareConfig>,
     saved_tokens: Option<&[SavedToken]>,
+    subject: &str,
 ) -> Result<(Arc<dyn DnsRecordWriter>, bool)> {
     // Priority order:
     //   1. Cloudflare (explicit, operator-chosen)
@@ -376,8 +388,8 @@ fn build_writer(
     //   4. In-memory stub + publish_configured=false
     if let Some(cf) = cloudflare {
         let token = read_cloudflare_token(&cf.api_token_path)?;
-        let cfg = CloudflarePublisherConfig::new(cf.zone_id.clone(), token);
-        let writer = CloudflarePublisher::new(cfg).context("building CloudflarePublisher")?;
+        let writer = CloudflarePublisher::new(cloudflare_publisher_config(cf, token, subject))
+            .context("building CloudflarePublisher")?;
         return Ok((Arc::new(writer), true));
     }
     if let Some(p) = publish {
@@ -638,5 +650,23 @@ fn explain_open_failure(err: dnsmesh_client::ClientError) -> anyhow::Error {
             )
         }
         _ => anyhow::Error::new(err).context("constructing DmpClient"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without the owner a Cloudflare publisher never prunes the records
+    /// its own messages left behind, and they pile up in the zone.
+    #[test]
+    fn the_cloudflare_publisher_prunes_as_this_identity() {
+        let cf = CloudflareConfig {
+            zone_id: "0123456789abcdef0123456789abcdef".to_string(),
+            api_token_path: PathBuf::from("unused"),
+        };
+        let cfg = cloudflare_publisher_config(&cf, "token".to_string(), "alice@example.com");
+        assert_eq!(cfg.owner.as_deref(), Some("alice@example.com"));
+        assert_eq!(cfg.zone_id, cf.zone_id);
     }
 }
