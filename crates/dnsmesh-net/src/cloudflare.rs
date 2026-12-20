@@ -601,13 +601,16 @@ mod tests {
             .unwrap());
     }
 
-    /// Log lines written while `f` runs on this thread.
-    #[derive(Clone, Default)]
-    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    thread_local! {
+        static THREAD_LOGS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 
-    impl std::io::Write for Logs {
+    /// Writes into the log buffer of the thread that logged.
+    struct ThreadLogs;
+
+    impl std::io::Write for ThreadLogs {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
+            THREAD_LOGS.with(|logs| logs.borrow_mut().extend_from_slice(buf));
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -615,17 +618,31 @@ mod tests {
         }
     }
 
+    /// Start capturing what this thread logs. The subscriber is global, not
+    /// set per test: tracing caches per call site whether anyone listens,
+    /// and a test on another thread with no subscriber would cache "nobody"
+    /// for the call sites this test watches.
+    fn capture_this_thread() {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| ThreadLogs)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        THREAD_LOGS.with(|logs| logs.borrow_mut().clear());
+    }
+
+    fn this_thread_logs() -> String {
+        THREAD_LOGS.with(|logs| String::from_utf8_lossy(&logs.borrow()).into_owned())
+    }
+
     /// Publishing without an owner prunes nothing, and the operator is told
     /// so once, not on every publish.
     #[tokio::test]
     async fn publishing_without_an_owner_warns_once() {
-        let logs = Logs::default();
-        let sink = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || sink.clone())
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        capture_this_thread();
 
         let server = MockServer::start().await;
         let zone_id = "dddddddddddddddddddddddddddddddd";
@@ -649,7 +666,7 @@ mod tests {
                 .await
                 .unwrap());
         }
-        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let text = this_thread_logs();
         assert_eq!(text.matches("pruning is off").count(), 1, "{text}");
     }
 
