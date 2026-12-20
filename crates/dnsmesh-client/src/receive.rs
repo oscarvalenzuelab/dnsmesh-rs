@@ -139,8 +139,8 @@ pub(crate) fn unix_now() -> u64 {
 ///
 /// A message that could not be checked (a store error, a lookup that
 /// failed) is left unseen and comes again on the next check. `error` is the
-/// first such failure, for the caller to show, e.g. "some messages could not
-/// be checked: <error>".
+/// first such failure, for the caller to show, e.g.
+/// `some messages could not be checked: <error>`.
 #[derive(Debug, Default)]
 pub struct Received {
     /// The messages opened, already marked as seen: the caller must keep them.
