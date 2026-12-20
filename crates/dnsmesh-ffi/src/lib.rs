@@ -295,7 +295,10 @@ impl From<dnsmesh_client::ClientError> for FfiError {
         use dnsmesh_client::ClientError as CE;
         match err {
             CE::InvalidConfig(msg) | CE::Group(msg) => Self::InvalidConfig { message: msg },
-            e @ CE::AmbiguousContact { .. } => Self::InvalidConfig {
+            e @ (CE::AmbiguousContact { .. }
+            | CE::InvalidWallPost(_)
+            | CE::NotYourWallPost
+            | CE::WallUsernameNotAllowed { .. }) => Self::InvalidConfig {
                 message: e.to_string(),
             },
             CE::InvalidAddress { address } => Self::InvalidConfig {
@@ -320,7 +323,8 @@ impl From<dnsmesh_client::ClientError> for FfiError {
             | CE::Prekey(_)
             | CE::Manifest(_)
             | CE::Erasure(_)
-            | CE::Chunking(_)) => Self::Internal {
+            | CE::Chunking(_)
+            | CE::Wall(_)) => Self::Internal {
                 message: other.to_string(),
             },
         }

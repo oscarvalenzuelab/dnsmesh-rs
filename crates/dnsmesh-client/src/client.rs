@@ -101,6 +101,8 @@ pub struct DmpClient {
     /// rotation/revocation records is still pre-audit in the Python
     /// source-of-truth.
     pub(crate) rotation_chain_enabled: bool,
+    /// Author signing keys seen by `verify_wall_post`, by `(username, zone)`.
+    pub(crate) wall_identity_cache: crate::wall::IdentityCache,
 }
 
 impl std::fmt::Debug for DmpClient {
@@ -191,6 +193,7 @@ impl DmpClient {
             group_store,
             group_sync: tokio::sync::Mutex::new(()),
             rotation_chain_enabled: config.rotation_chain_enabled,
+            wall_identity_cache: crate::wall::IdentityCache::default(),
         };
         client.canonicalize_stored_contacts()?;
         Ok(client)

@@ -381,6 +381,63 @@ mod tests {
         }
     }
 
+    fn raw_wire(body: &[u8], signer: &DmpCrypto) -> String {
+        let sig = signer.sign_data(body);
+        let mut raw = body.to_vec();
+        raw.extend_from_slice(&sig);
+        format!("{RECORD_PREFIX}{}", BASE64_STANDARD.encode(raw))
+    }
+
+    #[test]
+    fn body_signed_by_a_key_other_than_the_embedded_one_is_none() {
+        let body = post("hello").to_body_bytes().unwrap();
+        let other = DmpCrypto::from_private_bytes(&[0x22; 32]).unwrap();
+        assert!(WallPost::parse_and_verify(&raw_wire(&body, &other)).is_none());
+        assert!(WallPost::parse_and_verify(&raw_wire(&body, &crypto())).is_some());
+    }
+
+    #[test]
+    fn wrong_magic_is_none() {
+        let mut body = post("hello").to_body_bytes().unwrap();
+        body[0] ^= 1;
+        assert_eq!(WallPost::from_body_bytes(&body), Err(WallError::WrongMagic));
+        assert!(WallPost::parse_and_verify(&raw_wire(&body, &crypto())).is_none());
+    }
+
+    #[test]
+    fn truncated_body_is_none() {
+        let body = post("hello").to_body_bytes().unwrap();
+        for cut in [1, 5, body.len() - 1] {
+            let short = &body[..body.len() - cut];
+            assert!(WallPost::from_body_bytes(short).is_err(), "cut {cut}");
+            assert!(
+                WallPost::parse_and_verify(&raw_wire(short, &crypto())).is_none(),
+                "cut {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_text_is_none() {
+        let mut body = post("hello").to_body_bytes().unwrap();
+        let n = body.len();
+        body[n - 1] = 0xff;
+        assert_eq!(
+            WallPost::from_body_bytes(&body),
+            Err(WallError::InvalidUtf8)
+        );
+        assert!(WallPost::parse_and_verify(&raw_wire(&body, &crypto())).is_none());
+    }
+
+    #[test]
+    fn zone_length_bounds() {
+        let mut p = post("x");
+        p.zone = "z".repeat(255);
+        assert!(p.to_body_bytes().is_ok());
+        p.zone = "z".repeat(256);
+        assert_eq!(p.to_body_bytes(), Err(WallError::BadZone));
+    }
+
     #[test]
     fn rrset_name_is_wall_over_identity_domain() {
         assert_eq!(

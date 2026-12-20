@@ -2302,3 +2302,22 @@ async fn a_store_failure_for_one_sender_is_reported_with_the_rest() {
     assert!(got.error.is_none());
     assert_eq!(bob.list_intros().await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn wall_post_round_trip() {
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice", store.clone()).await;
+    let bob = make_client("bob", store.clone()).await;
+    alice.publish_identity(false).await.unwrap();
+    let (post, wire) = alice.publish_wall_post("hello wall", 280).await.unwrap();
+
+    let name = dnsmesh_core::wall::wall_rrset_name("alice", "mesh.local");
+    let at_name = store.query_txt_record(&name).await.unwrap().unwrap();
+    assert_eq!(at_name, vec![wire.clone()]);
+
+    let verified = bob.verify_wall_post(&wire).await.unwrap();
+    assert_eq!(verified, Some(post));
+
+    alice.delete_wall_post(&wire).await.unwrap();
+    assert!(store.query_txt_record(&name).await.unwrap().is_none());
+}
