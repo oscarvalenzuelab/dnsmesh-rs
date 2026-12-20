@@ -502,7 +502,7 @@ fn skip_failed_lookup(
 /// What a check returns when it met `error`. Every message in `delivered`
 /// is already marked as seen, so it is returned and the error only logged.
 /// The error is returned only when no opened message would go with it.
-fn keep_opened(
+pub(crate) fn keep_opened(
     delivered: Vec<InboxMessage>,
     error: Option<ClientError>,
 ) -> Result<Vec<InboxMessage>, ClientError> {

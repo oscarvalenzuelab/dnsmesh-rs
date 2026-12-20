@@ -2107,3 +2107,139 @@ async fn quitting_while_a_prekey_is_unpublished_keeps_the_intro() {
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].payload, b"hello stranger");
 }
+
+/// A client whose store is a file, and a second connection to that file the
+/// test can use to make the store fail.
+async fn client_on_disk(
+    name: &str,
+    store: Arc<InMemoryDnsStore>,
+    dir: &tempfile::TempDir,
+) -> (DmpClient, dnsmesh_storage::OpenedDb) {
+    let passphrase = format!("passphrase-for-{name}");
+    let path = dir.path().join(format!("{name}.sqlite"));
+    let client = DmpClient::new(DmpClientConfig {
+        username: name.to_string(),
+        passphrase: passphrase.clone(),
+        domain: "mesh.local".to_string(),
+        kdf_salt: Some(salt(name)),
+        db_path: Some(path.clone()),
+        writer: store.clone(),
+        reader: store,
+        rotation_chain_enabled: false,
+    })
+    .await
+    .unwrap();
+    let key =
+        dnsmesh_core::crypto::DmpCrypto::from_passphrase(&passphrase, Some(salt(name).as_slice()))
+            .unwrap()
+            .derive_storage_key();
+    let side = dnsmesh_storage::OpenedDb::open(&path, key.as_ref()).unwrap();
+    (client, side)
+}
+
+/// Makes every insert into `table` fail once it holds `rows` rows. The
+/// error is an integer overflow, not a constraint, so nothing reads it as a
+/// duplicate.
+fn fail_inserts(side: &dnsmesh_storage::OpenedDb, table: &str, rows: u32) {
+    side.connection()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_{table} BEFORE INSERT ON {table} \
+             WHEN (SELECT count(*) FROM {table}) >= {rows} \
+             BEGIN SELECT abs(-9223372036854775808); END;"
+        ))
+        .unwrap();
+}
+
+fn stop_failing(side: &dnsmesh_storage::OpenedDb, table: &str) {
+    side.connection()
+        .execute_batch(&format!("DROP TRIGGER fail_{table};"))
+        .unwrap();
+}
+
+/// A store failure on the second message of a check: the first, already
+/// marked as seen, still reaches the caller, and the second comes on the
+/// next check (#31).
+#[tokio::test]
+async fn a_store_failure_keeps_the_messages_already_opened() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-sf", store.clone()).await;
+    let (bob, side) = client_on_disk("bob-sf", store.clone(), &dir).await;
+    alice.publish_identity(false).await.unwrap();
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(5, 3600).await.unwrap();
+    let bob_contact = alice.fetch_identity("bob-sf@mesh.local").await.unwrap();
+    let alice_contact = bob.fetch_identity("alice-sf@mesh.local").await.unwrap();
+    alice.add_contact(bob_contact).await.unwrap();
+    bob.add_contact(alice_contact).await.unwrap();
+    alice.send_message("bob-sf", b"one").await.unwrap();
+    alice.send_message("bob-sf", b"two").await.unwrap();
+
+    fail_inserts(&side, "replay_cache", 1);
+    let first = bob.receive_messages().await.unwrap();
+    assert_eq!(first.len(), 1, "{first:?}");
+
+    stop_failing(&side, "replay_cache");
+    let second = bob.receive_messages().await.unwrap();
+    let mut all: Vec<Vec<u8>> = first
+        .into_iter()
+        .chain(second)
+        .map(|m| m.plaintext)
+        .collect();
+    all.sort();
+    assert_eq!(all, [b"one".to_vec(), b"two".to_vec()]);
+}
+
+/// A store failure before anything is opened is still an error.
+#[tokio::test]
+async fn a_store_failure_with_nothing_opened_is_an_error() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-sf0", store.clone()).await;
+    let (bob, side) = client_on_disk("bob-sf0", store.clone(), &dir).await;
+    alice.publish_identity(false).await.unwrap();
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(5, 3600).await.unwrap();
+    let bob_contact = alice.fetch_identity("bob-sf0@mesh.local").await.unwrap();
+    let alice_contact = bob.fetch_identity("alice-sf0@mesh.local").await.unwrap();
+    alice.add_contact(bob_contact).await.unwrap();
+    bob.add_contact(alice_contact).await.unwrap();
+    alice.send_message("bob-sf0", b"one").await.unwrap();
+
+    fail_inserts(&side, "replay_cache", 0);
+    assert!(bob.receive_messages().await.is_err());
+    stop_failing(&side, "replay_cache");
+    let inbox = bob.receive_messages().await.unwrap();
+    assert_eq!(inbox.len(), 1);
+}
+
+/// An introduction that cannot be queued is not marked as seen, so the next
+/// check queues it.
+#[tokio::test]
+async fn an_introduction_that_cannot_be_queued_comes_again() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-iq", store.clone()).await;
+    let carol = make_client("carol-iq", store.clone()).await;
+    let (bob, side) = client_on_disk("bob-iq", store.clone(), &dir).await;
+    alice.publish_identity(false).await.unwrap();
+    carol.publish_identity(false).await.unwrap();
+    bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(5, 3600).await.unwrap();
+    let bob_contact = alice.fetch_identity("bob-iq@mesh.local").await.unwrap();
+    alice.add_contact(bob_contact).await.unwrap();
+    // Bob pins carol only, so alice is someone he does not know.
+    let carol_contact = bob.fetch_identity("carol-iq@mesh.local").await.unwrap();
+    bob.add_contact(carol_contact).await.unwrap();
+    alice.send_message("bob-iq", b"hello bob").await.unwrap();
+
+    fail_inserts(&side, "intro_queue", 0);
+    assert!(bob.receive_messages().await.is_err());
+    assert!(bob.list_intros().await.unwrap().is_empty());
+
+    stop_failing(&side, "intro_queue");
+    assert!(bob.receive_messages().await.unwrap().is_empty());
+    let pending = bob.list_intros().await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].payload, b"hello bob");
+}

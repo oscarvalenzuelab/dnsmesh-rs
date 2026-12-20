@@ -41,6 +41,7 @@ use dnsmesh_storage::{NewIntro, StoredGroup};
 use futures_util::stream::{self, StreamExt};
 
 use crate::addressing::{chunk_domain, msg_key, slot_domain, SLOT_COUNT};
+use crate::claim::keep_opened;
 use crate::client::DmpClient;
 use crate::contacts::Contact;
 use crate::error::ClientError;
@@ -174,105 +175,115 @@ impl DmpClient {
         let mut unpublished: HashSet<u32> = HashSet::new();
         let now = unix_now();
 
-        for (zone, slots) in zones.iter().zip(answers.chunks(SLOT_COUNT as usize)) {
-            for records in slots.iter().flatten() {
-                for record in records {
-                    let Some((manifest, _sig)) = SlotManifest::parse_and_verify(record) else {
-                        continue;
-                    };
-                    // Cross-check the manifest is actually for us. A signed
-                    // manifest under our slot label that names a different
-                    // recipient is malformed (or hostile); drop it.
-                    if manifest.recipient_id != self.user_id {
-                        continue;
-                    }
-                    if manifest.is_expired(Some(now)) {
-                        continue;
-                    }
-                    let in_pinned_set = pinned.contains(&manifest.sender_spk);
-                    // Rotation-chain check: when a manifest is signed
-                    // by a key not directly pinned, ask the published
-                    // rotation chain whether some pinned contact has
-                    // rotated TO this key. If so, treat the manifest
-                    // as if it were pinned (deliver to inbox, not
-                    // quarantine). Off by default; opt-in via
-                    // DmpClientConfig::rotation_chain_enabled.
-                    let rotation_accepted =
-                        if !in_pinned_set && !tofu_mode && self.rotation_chain_enabled {
-                            crate::rotation_chain::rotation_manifest_accepted(
+        // A message is marked as seen when it is opened, so an error part way
+        // through must not take the ones already opened with it.
+        let outcome: Result<(), ClientError> = async {
+            for (zone, slots) in zones.iter().zip(answers.chunks(SLOT_COUNT as usize)) {
+                for records in slots.iter().flatten() {
+                    for record in records {
+                        let Some((manifest, _sig)) = SlotManifest::parse_and_verify(record) else {
+                            continue;
+                        };
+                        // Cross-check the manifest is actually for us. A signed
+                        // manifest under our slot label that names a different
+                        // recipient is malformed (or hostile); drop it.
+                        if manifest.recipient_id != self.user_id {
+                            continue;
+                        }
+                        if manifest.is_expired(Some(now)) {
+                            continue;
+                        }
+                        let in_pinned_set = pinned.contains(&manifest.sender_spk);
+                        // Rotation-chain check: when a manifest is signed
+                        // by a key not directly pinned, ask the published
+                        // rotation chain whether some pinned contact has
+                        // rotated TO this key. If so, treat the manifest
+                        // as if it were pinned (deliver to inbox, not
+                        // quarantine). Off by default; opt-in via
+                        // DmpClientConfig::rotation_chain_enabled.
+                        let rotation_accepted =
+                            if !in_pinned_set && !tofu_mode && self.rotation_chain_enabled {
+                                crate::rotation_chain::rotation_manifest_accepted(
+                                    &self.reader,
+                                    &listed,
+                                    &manifest.sender_spk,
+                                )
+                                .await?
+                            } else {
+                                false
+                            };
+                        let quarantine = !tofu_mode && !in_pinned_set && !rotation_accepted;
+                        // Drop hard if the sender is on the denylist. Skip
+                        // the decrypt entirely so we don't burn the prekey
+                        // for a sender we've already chosen to ignore.
+                        // Group mail is the exception: see `group_peers`.
+                        let blocked = !in_pinned_set
+                            && !rotation_accepted
+                            && self.intro_queue.is_blocked(&manifest.sender_spk)?;
+                        if quarantine && blocked && !group_peers.contains(&manifest.sender_spk) {
+                            continue;
+                        }
+                        // Rotation-revocation cross-check: a manifest
+                        // signed by a pinned key that the same subject has
+                        // since revoked must drop. Without this a
+                        // compromised-key holder keeps delivering to every
+                        // pinned recipient until they re-pin out of band.
+                        if in_pinned_set
+                            && self.rotation_chain_enabled
+                            && crate::rotation_chain::rotation_manifest_revoked(
                                 &self.reader,
                                 &listed,
                                 &manifest.sender_spk,
                             )
                             .await?
-                        } else {
-                            false
+                        {
+                            continue;
+                        }
+                        // has_seen + record around the decrypt work means a
+                        // transient DNS miss during chunk fetch doesn't
+                        // permanently blacklist a valid manifest — the next
+                        // receive_messages() retries it. (Python's M10 path uses
+                        // a richer claim_for_decode/release/finalize sweep to
+                        // dedupe across concurrent workers; M3 single-process
+                        // semantics don't need that.) Replay-cache key is
+                        // (sender_spk, msg_id) — independent of source zone,
+                        // so a manifest seen via the own-zone walk is still
+                        // dedup'd if a pinned-contact walk re-finds it. We
+                        // dedup intro-queue traffic too: a quarantined
+                        // message that the user later accepts shouldn't
+                        // re-quarantine on the next poll.
+                        if self
+                            .replay_cache
+                            .has_seen(&manifest.sender_spk, &manifest.msg_id)?
+                        {
+                            continue;
+                        }
+                        let Some(decoded) = self.fetch_and_decrypt(&manifest, zone).await else {
+                            continue;
                         };
-                    let quarantine = !tofu_mode && !in_pinned_set && !rotation_accepted;
-                    // Drop hard if the sender is on the denylist. Skip
-                    // the decrypt entirely so we don't burn the prekey
-                    // for a sender we've already chosen to ignore.
-                    // Group mail is the exception: see `group_peers`.
-                    let blocked = !in_pinned_set
-                        && !rotation_accepted
-                        && self.intro_queue.is_blocked(&manifest.sender_spk)?;
-                    if quarantine && blocked && !group_peers.contains(&manifest.sender_spk) {
-                        continue;
-                    }
-                    // Rotation-revocation cross-check: a manifest
-                    // signed by a pinned key that the same subject has
-                    // since revoked must drop. Without this a
-                    // compromised-key holder keeps delivering to every
-                    // pinned recipient until they re-pin out of band.
-                    if in_pinned_set
-                        && self.rotation_chain_enabled
-                        && crate::rotation_chain::rotation_manifest_revoked(
-                            &self.reader,
-                            &listed,
-                            &manifest.sender_spk,
-                        )
-                        .await?
-                    {
-                        continue;
-                    }
-                    // has_seen + record around the decrypt work means a
-                    // transient DNS miss during chunk fetch doesn't
-                    // permanently blacklist a valid manifest — the next
-                    // receive_messages() retries it. (Python's M10 path uses
-                    // a richer claim_for_decode/release/finalize sweep to
-                    // dedupe across concurrent workers; M3 single-process
-                    // semantics don't need that.) Replay-cache key is
-                    // (sender_spk, msg_id) — independent of source zone,
-                    // so a manifest seen via the own-zone walk is still
-                    // dedup'd if a pinned-contact walk re-finds it. We
-                    // dedup intro-queue traffic too: a quarantined
-                    // message that the user later accepts shouldn't
-                    // re-quarantine on the next poll.
-                    if self
-                        .replay_cache
-                        .has_seen(&manifest.sender_spk, &manifest.msg_id)?
-                    {
-                        continue;
-                    }
-                    let Some(decoded) = self.fetch_and_decrypt(&manifest, zone).await else {
-                        continue;
-                    };
-                    let standing = Standing {
-                        quarantine,
-                        blocked,
-                    };
-                    if !self.settle(&manifest, decoded, standing, &groups, &mut results)? {
-                        continue;
-                    }
-                    // Last, because it waits on the network. The message is
-                    // already marked as seen, so an introduction must be in
-                    // the queue before anything can interrupt us. `results`
-                    // is still lost if the caller drops this future.
-                    if unpublished.insert(manifest.prekey_id) {
-                        self.unpublish_prekey(manifest.prekey_id).await;
+                        let standing = Standing {
+                            quarantine,
+                            blocked,
+                        };
+                        if !self.settle(&manifest, decoded, standing, &groups, &mut results)? {
+                            continue;
+                        }
+                        // Last, because it waits on the network. The message is
+                        // already marked as seen, so an introduction must be in
+                        // the queue before anything can interrupt us. `results`
+                        // is still lost if the caller drops this future.
+                        if unpublished.insert(manifest.prekey_id) {
+                            self.unpublish_prekey(manifest.prekey_id).await;
+                        }
                     }
                 }
             }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = outcome {
+            // Group messages stay stored for the next check.
+            return keep_opened(results, Some(e));
         }
 
         // Nothing below may wait on the network: what is taken is gone.
@@ -380,8 +391,8 @@ impl DmpClient {
                 false
             }));
         }
-        self.mark_seen(manifest)?;
         if group != GroupField::None || standing.blocked {
+            self.mark_seen(manifest)?;
             return Ok(true);
         }
         if standing.quarantine {
@@ -397,6 +408,9 @@ impl DmpClient {
             // `None` if absent/untrusted) — intro UI can render the
             // canonical address instead of forcing the user to recognize
             // a raw 32-byte SPK.
+            //
+            // Queued before it is marked as seen: if queueing fails it is
+            // opened again next time. Queueing it twice is a no-op.
             let _ = self.intro_queue.enqueue(NewIntro {
                 sender_spk: &manifest.sender_spk,
                 sender_username: message.sender_label.as_deref(),
@@ -404,7 +418,9 @@ impl DmpClient {
                 payload: &message.plaintext,
                 expires_at: manifest.exp,
             })?;
+            self.mark_seen(manifest)?;
         } else {
+            self.mark_seen(manifest)?;
             inbox.push(message);
         }
         Ok(true)
