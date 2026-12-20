@@ -60,6 +60,9 @@ pub async fn run(
         );
     }
 
+    // A Python CLI config is not ours to delete.
+    ConfigFile::refuse_other_client(&config_path)?;
+
     // Confirm before doing anything irreversible.
     confirm(&config_path, args.remote, args.yes)?;
 

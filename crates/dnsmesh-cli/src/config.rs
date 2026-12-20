@@ -16,11 +16,58 @@
 //!     different folder pick up a different sqlite file, which is the
 //!     source of about half of every "where did my keys go?" bug
 //!     report we want to avoid.
+//!
+//! The Python CLI keeps its config at the same `~/.dmp/config.yaml` and
+//! shares `username`, `domain` and `kdf_salt` with ours on purpose, so a
+//! passphrase derives one identity in both. Everything else in it is its
+//! own, including the TSIG secret in plain text, and its identity lives in
+//! that file rather than in our database. So a config carrying keys only
+//! the Python CLI writes, with no database of ours behind it, is refused
+//! before anything reads it or writes beside it. The Python CLI applies
+//! the mirror rule: a config with our database behind it is ours.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+
+/// Keys the Python CLI writes into its config and this CLI never does,
+/// from `CLIConfig` in its `dmp/cli.py`. A fresh Python config spells out
+/// every one of them, so any one is enough to tell. The most telling come
+/// first, because the refusal names the first few it finds.
+const PYTHON_CLI_KEYS: &[&str] = &[
+    "tsig_secret_hex",
+    "endpoint",
+    "http_token",
+    "allow_tofu",
+    "bootstrap_signer_spk",
+    "bootstrap_user_domain",
+    "claim_provider_override",
+    "claim_provider_zone",
+    "cluster_base_domain",
+    "cluster_enabled",
+    "cluster_node_token",
+    "cluster_operator_spk",
+    "cluster_refresh_interval",
+    "contacts",
+    "dns_host",
+    "dns_port",
+    "dns_resolvers",
+    "dnssec_required",
+    "identity_domain",
+    "local_node_dns_port",
+    "local_node_dns_server",
+    "passphrase_file",
+    "recv_primary_interval_seconds",
+    "recv_secondary_disable",
+    "recv_secondary_interval_seconds",
+    "tsig_algorithm",
+    "tsig_dns_port",
+    "tsig_dns_server",
+    "tsig_key_name",
+    "tsig_zone",
+    "verify_pubkey",
+];
 
 /// Top-level on-disk shape.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -139,15 +186,29 @@ impl ConfigFile {
             Some(p) => p.to_path_buf(),
             None => Self::default_path()?,
         };
-        let raw = std::fs::read_to_string(&path).with_context(|| {
+        Self::read(&path)?.resolve(path)
+    }
+
+    /// Read the YAML at `path` without resolving it. Refuses a config that
+    /// belongs to the Python CLI, so nothing reads it or writes beside it.
+    pub fn read(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).with_context(|| {
             format!(
                 "could not read config at {} — run `dnsmesh init` first",
                 path.display()
             )
         })?;
-        let parsed: Self = serde_yaml::from_str(&raw)
-            .with_context(|| format!("invalid YAML in {}", path.display()))?;
-        parsed.resolve(path)
+        refuse_python_config(path, &raw)?;
+        serde_yaml::from_str(&raw).with_context(|| format!("invalid YAML in {}", path.display()))
+    }
+
+    /// Fail if the config at `path` belongs to the Python CLI. An absent or
+    /// unreadable file passes; reading it for use reports that.
+    pub fn refuse_other_client(path: &Path) -> Result<()> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => refuse_python_config(path, &raw),
+            Err(_) => Ok(()),
+        }
     }
 
     /// Same as [`Self::load`] but tolerates a missing file by returning
@@ -170,16 +231,61 @@ impl ConfigFile {
         self.resolve(config_path.to_path_buf())
     }
 
-    /// Persist to YAML at `path`. Creates parent directories as needed.
+    /// Persist to YAML at `path`, readable by its owner only. Creates parent
+    /// directories as needed. Keys already in the file that this struct does
+    /// not model are kept: the Python CLI wrote some into configs of ours.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating config directory {}", parent.display()))?;
         }
-        let yaml = serde_yaml::to_string(self).context("serializing config")?;
-        std::fs::write(path, yaml)
-            .with_context(|| format!("writing config to {}", path.display()))?;
-        Ok(())
+        let serde_yaml::Value::Mapping(mut out) =
+            serde_yaml::to_value(self).context("serializing config")?
+        else {
+            return Err(anyhow!("config did not serialize to a mapping"));
+        };
+        if let Some(existing) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_yaml::from_str::<serde_yaml::Mapping>(&raw).ok())
+        {
+            let modelled = Self::modelled_keys()?;
+            for (key, value) in existing {
+                if !modelled.contains_key(&key) {
+                    out.insert(key, value);
+                }
+            }
+        }
+        let yaml = serde_yaml::to_string(&out).context("serializing config")?;
+        write_owner_only(path, yaml.as_bytes())
+            .with_context(|| format!("writing config to {}", path.display()))
+    }
+
+    /// Every top-level key this struct writes when all of it is set. Built
+    /// from a full value so a field added later is counted without anyone
+    /// listing it: the literal does not compile until it names the field.
+    fn modelled_keys() -> Result<serde_yaml::Mapping> {
+        let full = Self {
+            username: String::new(),
+            domain: String::new(),
+            db_path: Some(PathBuf::new()),
+            resolvers: Some(Vec::new()),
+            kdf_salt: Some(String::new()),
+            publish: Some(PublishConfig {
+                zone: String::new(),
+                server: String::new(),
+                tsig_key_name: String::new(),
+                tsig_algorithm: String::new(),
+                tsig_secret_path: PathBuf::new(),
+            }),
+            cloudflare: Some(CloudflareConfig {
+                zone_id: String::new(),
+                api_token_path: PathBuf::new(),
+            }),
+        };
+        match serde_yaml::to_value(full).context("serializing config")? {
+            serde_yaml::Value::Mapping(m) => Ok(m),
+            _ => Err(anyhow!("config did not serialize to a mapping")),
+        }
     }
 
     fn resolve(self, config_path: PathBuf) -> Result<ResolvedConfig> {
@@ -245,6 +351,66 @@ impl ConfigFile {
             cloudflare,
             kdf_salt,
         })
+    }
+}
+
+/// Fail if `raw`, read from `path`, is the Python CLI's config: it carries
+/// a key only the Python CLI writes and no database of ours is behind it.
+fn refuse_python_config(path: &Path, raw: &str) -> Result<()> {
+    let Ok(data) = serde_yaml::from_str::<serde_yaml::Mapping>(raw) else {
+        // Reading it for use reports what is wrong with it.
+        return Ok(());
+    };
+    let home = path.parent().unwrap_or_else(|| Path::new("."));
+    let db = match data.get("db_path").and_then(serde_yaml::Value::as_str) {
+        Some(p) if !p.is_empty() => resolve_path(Path::new(p), home)?,
+        _ => home.join("dmp-rs.sqlite"),
+    };
+    // Our database behind it makes it ours, whatever the Python CLI added.
+    if db.exists() {
+        return Ok(());
+    }
+    let found: Vec<&str> = PYTHON_CLI_KEYS
+        .iter()
+        .copied()
+        .filter(|key| data.contains_key(*key))
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    let named = if found.len() > 3 {
+        format!("{} and {} more", found[..3].join(", "), found.len() - 3)
+    } else {
+        found.join(", ")
+    };
+    Err(anyhow!(
+        "{} is a config of the Python dnsmesh CLI: it carries {named}, which this CLI \
+         never writes, and no database of this CLI is at {}. Refusing to read it or to \
+         write anything beside it; nothing was changed. Point this CLI at a directory \
+         of its own with --config or DMP_CONFIG_HOME.",
+        path.display(),
+        db.display()
+    ))
+}
+
+/// Write `bytes` to `path` with mode 600, also when the file already exists
+/// with a wider mode. It can name the TSIG secret and Cloudflare token files.
+fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        options.mode(0o600);
+        let mut file = options.open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        options.open(path)?.write_all(bytes)
     }
 }
 
@@ -418,5 +584,132 @@ mod tests {
             Some(v) => std::env::set_var("DMP_CONFIG_HOME", v),
             None => std::env::remove_var("DMP_CONFIG_HOME"),
         }
+    }
+
+    /// A save keeps the keys it does not model. The Python CLI wrote some
+    /// into configs of ours, and the desktop app reads others.
+    #[test]
+    fn save_keeps_keys_it_does_not_model() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        std::fs::write(
+            &cfg_path,
+            "username: alice\ndomain: mesh.local\nverify_pubkey: abcd\ncontacts:\n  bob: x\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("dmp-rs.sqlite"), b"").unwrap();
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        let mut cfg: ConfigFile = serde_yaml::from_str(&raw).unwrap();
+        cfg.resolvers = Some(vec!["1.1.1.1".into()]);
+        cfg.save(&cfg_path).unwrap();
+
+        let saved: serde_yaml::Mapping =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(saved["verify_pubkey"], "abcd");
+        assert_eq!(saved["contacts"]["bob"], "x");
+        assert_eq!(saved["resolvers"][0], "1.1.1.1");
+        assert_eq!(saved["username"], "alice");
+    }
+
+    /// A key we model and have cleared is not brought back from the file.
+    #[test]
+    fn save_drops_a_key_it_models_and_cleared() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        std::fs::write(
+            &cfg_path,
+            "username: alice\ndomain: mesh.local\nresolvers: [1.1.1.1]\n",
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        let mut cfg: ConfigFile = serde_yaml::from_str(&raw).unwrap();
+        cfg.resolvers = None;
+        cfg.save(&cfg_path).unwrap();
+        let saved: serde_yaml::Mapping =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(!saved.contains_key("resolvers"), "{saved:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_makes_an_existing_config_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        std::fs::write(&cfg_path, "username: alice\ndomain: mesh.local\n").unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let cfg: ConfigFile =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        cfg.save(&cfg_path).unwrap();
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// A config written by the Python CLI's `CLIConfig.save`.
+    const PYTHON_CONFIG: &str = include_str!("../tests/fixtures/python-cli-config.yaml");
+
+    /// Every key the Python CLI writes is either one we share or one we
+    /// refuse on. A key it adds later and we miss shows up here once the
+    /// fixture is written again from the Python side.
+    #[test]
+    fn every_python_key_is_shared_or_refused_on() {
+        let data: serde_yaml::Mapping = serde_yaml::from_str(PYTHON_CONFIG).unwrap();
+        let modelled = ConfigFile::modelled_keys().unwrap();
+        let mut unknown: Vec<&str> = data
+            .keys()
+            .filter_map(serde_yaml::Value::as_str)
+            .filter(|key| !modelled.contains_key(*key) && !PYTHON_CLI_KEYS.contains(key))
+            .collect();
+        unknown.sort_unstable();
+        assert_eq!(unknown, Vec::<&str>::new());
+        // And no key we write is on the list, or we would refuse our own.
+        for key in modelled.keys().filter_map(serde_yaml::Value::as_str) {
+            assert!(!PYTHON_CLI_KEYS.contains(&key), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_python_config_is_refused_unread() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        std::fs::write(&cfg_path, PYTHON_CONFIG).unwrap();
+        let err = format!("{:#}", ConfigFile::load(Some(&cfg_path)).unwrap_err());
+        assert!(err.contains("Python"), "{err}");
+        assert!(err.contains("tsig_secret_hex"), "{err}");
+        assert!(ConfigFile::refuse_other_client(&cfg_path).is_err());
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), PYTHON_CONFIG);
+    }
+
+    /// Our database where `db_path` points makes the config ours, the rule
+    /// the Python CLI applies from its side.
+    #[test]
+    fn python_keys_with_our_database_behind_them_are_ours() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        std::fs::write(
+            &cfg_path,
+            format!("{PYTHON_CONFIG}db_path: keys/mine.sqlite\n"),
+        )
+        .unwrap();
+        assert!(ConfigFile::load(Some(&cfg_path)).is_err());
+        std::fs::create_dir(dir.path().join("keys")).unwrap();
+        std::fs::write(dir.path().join("keys/mine.sqlite"), b"").unwrap();
+        let resolved = ConfigFile::load(Some(&cfg_path)).unwrap();
+        assert_eq!(resolved.db_path, dir.path().join("keys/mine.sqlite"));
+    }
+
+    /// A config with only the keys we share is ours, with or without a
+    /// database yet.
+    #[test]
+    fn shared_keys_alone_are_ours() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        std::fs::write(
+            &cfg_path,
+            "username: alice\ndomain: mesh.local\nkdf_salt: abab\nresolvers: [1.1.1.1]\n",
+        )
+        .unwrap();
+        ConfigFile::load(Some(&cfg_path)).unwrap();
     }
 }

@@ -227,10 +227,7 @@ impl ConfirmRequestOwned {
 /// expansion + validation; for register we want to read what the
 /// user actually wrote and persist what we add to it.
 fn load_raw_config(path: &Path) -> Result<ConfigFile> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("could not read config at {}", path.display()))?;
-    let cfg: ConfigFile = serde_yaml::from_str(&raw)
-        .with_context(|| format!("invalid YAML in {}", path.display()))?;
+    let cfg = ConfigFile::read(path)?;
     if cfg.username.trim().is_empty() {
         bail!("config: username must not be empty");
     }
@@ -402,15 +399,8 @@ pub async fn run_tsig_register(
         tsig_algorithm: body.tsig_algorithm.clone(),
         tsig_secret_path: secret_path.clone(),
     });
+    // Written with mode 600: it now names the TSIG secret's file.
     cfg.save(&config_path)?;
-    // Restore restrictive permissions after save (serde_yaml writes
-    // through std::fs::write which honors umask but not our explicit
-    // 0600 want). The config carries an Ed25519 public key in the
-    // username hash, but the TSIG-key path it now points at is the
-    // real secret — the public-key portion is fine to leak; pin the
-    // config to 0600 anyway so a future field that DOES carry secret
-    // material is safe by default.
-    chmod_0600(&config_path)?;
 
     println!("registered {subject} on {node_host}");
     println!("  TSIG key:  {}", body.tsig_key_name);
