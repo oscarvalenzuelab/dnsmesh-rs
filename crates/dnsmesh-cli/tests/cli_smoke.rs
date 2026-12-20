@@ -113,3 +113,104 @@ fn identity_publish_without_publish_block_fails_with_helpful_message() {
         .failure()
         .stderr(predicate::str::contains("publish:"));
 }
+
+/// Every file under `dir` with its bytes, to tell whether a run changed
+/// anything on disk.
+fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(snapshot(&path));
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            out.push((path, bytes));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A config written by the Python `dnsmesh` CLI (`CLIConfig.save`). It
+/// shares `username`, `domain` and `kdf_salt` with ours, so this CLI used to
+/// read it as its own and create its database beside it (#40).
+const PYTHON_CONFIG: &str = include_str!("fixtures/python-cli-config.yaml");
+
+#[test]
+fn a_python_cli_config_is_refused_and_left_as_it_was() {
+    let home = TempDir::new().unwrap();
+    std::fs::write(home.path().join("config.yaml"), PYTHON_CONFIG).unwrap();
+    let before = snapshot(home.path());
+
+    let commands: &[&[&str]] = &[
+        &["identity", "show"],
+        &["recv"],
+        &["contacts", "list"],
+        &["doctor"],
+        &["purge", "--yes"],
+        &[
+            "tsig",
+            "register",
+            "--node",
+            "127.0.0.1:9",
+            "--scheme",
+            "http",
+        ],
+    ];
+    for args in commands {
+        dnsmesh(&home)
+            .args(*args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Python"))
+            .stderr(predicate::str::contains("tsig_secret_hex"));
+        assert_eq!(
+            snapshot(home.path()),
+            before,
+            "`dnsmesh {}` changed the directory",
+            args.join(" ")
+        );
+    }
+    dnsmesh(&home)
+        .args(["init", "alice", "--domain", "mesh.local"])
+        .assert()
+        .failure();
+    assert_eq!(snapshot(home.path()), before);
+}
+
+/// The Python CLI wrote keys into configs of ours before it learned to
+/// refuse them. With our database beside it the config is still ours.
+#[test]
+fn our_config_with_keys_the_python_cli_added_still_works() {
+    let home = TempDir::new().unwrap();
+    dnsmesh(&home)
+        .args(["init", "alice", "--domain", "mesh.local"])
+        .assert()
+        .success();
+    let path = home.path().join("config.yaml");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("verify_pubkey: ''\ncontacts: {}\n");
+    std::fs::write(&path, text).unwrap();
+    dnsmesh(&home)
+        .args(["identity", "show"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("username:   alice"));
+}
+
+#[cfg(unix)]
+#[test]
+fn init_writes_the_config_readable_by_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = TempDir::new().unwrap();
+    dnsmesh(&home)
+        .args(["init", "alice", "--domain", "mesh.local"])
+        .assert()
+        .success();
+    let mode = std::fs::metadata(home.path().join("config.yaml"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
