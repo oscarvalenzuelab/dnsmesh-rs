@@ -1,0 +1,11 @@
+{
+  "seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "post": {
+    "post_id_hex": "000102030405060708090a0b0c0d0e0f",
+    "ts": 1766188800,
+    "username": "alice",
+    "zone": "example.com",
+    "text": "héllo wall 😀"
+  },
+  "wire": "v=dmp1;t=wall;d=RE1QV0wwMQABAgMEBQYHCAkKCwwNDg8AAAAAaUXnAAVhbGljZQtleGFtcGxlLmNvbW0m9HoMtSNKEwIDo5behELGN5wKiHhlG80N+Gj7RkLzABBow6lsbG8gd2FsbCDwn5iAzWI5NxGuw0mMx8AuttP86OsB8kmseoH8uMuLVbpGbOxau8tdTdvs0eXqM7zXXMXjS6euhisj/vQ3H82sJuzDBg=="
+}

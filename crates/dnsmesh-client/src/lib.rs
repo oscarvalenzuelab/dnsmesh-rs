@@ -20,6 +20,7 @@ pub mod rotate;
 pub(crate) mod rotation_chain;
 pub mod send;
 pub mod unpublish;
+pub mod wall;
 
 pub use claim::{ClaimFailure, ClaimSend, SendOptions};
 pub use client::{DmpClient, DmpClientConfig};
@@ -35,6 +36,7 @@ pub use rotate::{
     RotateOutcome, RotateReason, DEFAULT_ROTATION_EXP_SECONDS, DEFAULT_ROTATION_TTL_SECONDS,
 };
 pub use unpublish::UnpublishReport;
+pub use wall::WALL_TTL_SECONDS;
 // Re-export PendingIntro so CLI / FFI consumers don't have to take a
 // direct dnsmesh-storage dep just to render `dnsmesh intro list`.
 pub use dnsmesh_storage::{GroupState, PendingIntro};

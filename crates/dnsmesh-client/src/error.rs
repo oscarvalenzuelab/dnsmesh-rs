@@ -10,6 +10,7 @@ use dnsmesh_core::erasure::ErasureError;
 use dnsmesh_core::identity::IdentityError;
 use dnsmesh_core::manifest::ManifestError;
 use dnsmesh_core::prekeys::PrekeyError;
+use dnsmesh_core::wall::{WallError, WallTextProblem};
 use dnsmesh_net::NetError;
 use dnsmesh_storage::StorageError;
 
@@ -74,6 +75,26 @@ pub enum ClientError {
     /// A group could not be changed as asked. The text is for the user.
     #[error("{0}")]
     Group(String),
+
+    /// The post text was refused before sending.
+    #[error("invalid wall post: {0:?}")]
+    InvalidWallPost(WallTextProblem),
+
+    /// `delete_wall_post` was given a post this client did not author.
+    #[error("that wall post is not yours")]
+    NotYourWallPost,
+
+    /// This client's username is not one the wall accepts
+    /// (`[a-z0-9][a-z0-9._-]{0,63}`), so a node would refuse its posts.
+    #[error("username {username:?} cannot post to the wall")]
+    WallUsernameNotAllowed {
+        /// The client's username.
+        username: String,
+    },
+
+    /// A wall post could not be encoded.
+    #[error(transparent)]
+    Wall(#[from] WallError),
 
     /// Crypto layer failed (Argon2id KDF, ECDH, AEAD).
     #[error(transparent)]

@@ -2273,14 +2273,22 @@ async fn a_store_failure_for_one_sender_is_reported_with_the_rest() {
 
     // Slots are read in order. Make one of carol's messages sit in a later
     // slot than one of alice's.
-    let first_alice = slot_for_msg_id(&alice.send_message("bob-rp", b"from alice").await.unwrap());
+    // Slots are random, so alice's first message can land in the last slot.
+    // Keep sending from both until some carol slot is after some alice slot.
+    let mut alice_sent = 0usize;
+    let mut lowest_alice = u32::MAX;
+    let mut highest_carol = 0u32;
     let mut from_carol: Vec<Vec<u8>> = Vec::new();
-    let mut later = false;
-    while !later {
+    while from_carol.is_empty() || highest_carol <= lowest_alice {
         assert!(from_carol.len() < 30);
+        if from_carol.len() % 5 == 0 {
+            let id = alice.send_message("bob-rp", b"from alice").await.unwrap();
+            lowest_alice = lowest_alice.min(slot_for_msg_id(&id));
+            alice_sent += 1;
+        }
         let body = format!("from carol {}", from_carol.len()).into_bytes();
         let id = carol.send_message("bob-rp", &body).await.unwrap();
-        later = slot_for_msg_id(&id) > first_alice;
+        highest_carol = highest_carol.max(slot_for_msg_id(&id));
         from_carol.push(body);
     }
 
@@ -2288,7 +2296,7 @@ async fn a_store_failure_for_one_sender_is_reported_with_the_rest() {
     for _ in 0..2 {
         let got = bob.receive_messages_reporting().await.unwrap();
         assert!(got.error.is_some(), "the failure was not reported");
-        assert_eq!(got.unchecked, 1);
+        assert_eq!(got.unchecked, alice_sent);
         let mut bodies: Vec<Vec<u8>> = got.messages.into_iter().map(|m| m.plaintext).collect();
         bodies.sort();
         let mut want = from_carol.clone();
@@ -2300,5 +2308,24 @@ async fn a_store_failure_for_one_sender_is_reported_with_the_rest() {
     stop_failing(&side, "intro_queue");
     let got = bob.receive_messages_reporting().await.unwrap();
     assert!(got.error.is_none());
-    assert_eq!(bob.list_intros().await.unwrap().len(), 1);
+    assert_eq!(bob.list_intros().await.unwrap().len(), alice_sent);
+}
+
+#[tokio::test]
+async fn wall_post_round_trip() {
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice", store.clone()).await;
+    let bob = make_client("bob", store.clone()).await;
+    alice.publish_identity(false).await.unwrap();
+    let (post, wire) = alice.publish_wall_post("hello wall", 280).await.unwrap();
+
+    let name = dnsmesh_core::wall::wall_rrset_name("alice", "mesh.local");
+    let at_name = store.query_txt_record(&name).await.unwrap().unwrap();
+    assert_eq!(at_name, vec![wire.clone()]);
+
+    let verified = bob.verify_wall_post(&wire).await.unwrap();
+    assert_eq!(verified, Some(post));
+
+    alice.delete_wall_post(&wire).await.unwrap();
+    assert!(store.query_txt_record(&name).await.unwrap().is_none());
 }

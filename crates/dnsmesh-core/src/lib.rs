@@ -16,6 +16,7 @@ pub mod message;
 pub mod prekeys;
 pub mod revocation;
 pub mod rotation;
+pub mod wall;
 
 pub use crypto::{
     derive_user_id, deterministic_nonce, CryptoError, DmpCrypto, EncryptedMessage,
