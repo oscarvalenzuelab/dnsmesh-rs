@@ -565,6 +565,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_post_is_judged_by_the_identity_in_the_zone_it_names() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let (here, there) = (crypto(5), crypto(6));
+        publish_identity_for(&store, &here, "alice", 1000).await;
+        let other = make_record(&there, "alice", Some(1000), &[1])
+            .unwrap()
+            .sign(&there)
+            .unwrap();
+        store
+            .publish_txt_record(&identity_domain("alice", "other.example"), &other, 3600)
+            .await
+            .unwrap();
+        // bob reads on mesh.local
+        let bob = make_client("bob", store).await;
+        let (_, signed_remote) = post_by(&there, "alice", "other.example", "x");
+        let (_, signed_local) = post_by(&here, "alice", "other.example", "x");
+        assert!(bob
+            .verify_wall_post(&signed_remote)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(bob.verify_wall_post(&signed_local).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn two_keys_at_the_newest_timestamp_is_ambiguous() {
         let store = Arc::new(InMemoryDnsStore::new());
         let (a, b) = (crypto(5), crypto(6));

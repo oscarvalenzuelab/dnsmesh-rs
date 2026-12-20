@@ -327,6 +327,14 @@ mod tests {
             wall_text_problem("  \n ", 280),
             Some(WallTextProblem::Empty)
         );
+        assert_eq!(
+            wall_text_problem("\u{1c}", 280),
+            Some(WallTextProblem::Empty)
+        );
+        assert_eq!(
+            wall_text_problem("a\u{1c}b", 280),
+            Some(WallTextProblem::ControlChars)
+        );
         assert_eq!(wall_text_problem("a\nb", 280), None);
         assert_eq!(
             wall_text_problem("a\u{7}b", 280),
