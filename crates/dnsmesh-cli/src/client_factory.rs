@@ -138,6 +138,7 @@ pub async fn build_client(cfg: &ResolvedConfig, source: PassphraseSource) -> Res
             cfg.publish.as_ref(),
             cfg.cloudflare.as_ref(),
             saved_tokens.as_deref(),
+            &current_subject,
         )?;
         (reader, writer, configured)
     };
@@ -367,6 +368,7 @@ fn build_writer(
     publish: Option<&PublishConfig>,
     cloudflare: Option<&CloudflareConfig>,
     saved_tokens: Option<&[SavedToken]>,
+    subject: &str,
 ) -> Result<(Arc<dyn DnsRecordWriter>, bool)> {
     // Priority order:
     //   1. Cloudflare (explicit, operator-chosen)
@@ -376,7 +378,9 @@ fn build_writer(
     //   4. In-memory stub + publish_configured=false
     if let Some(cf) = cloudflare {
         let token = read_cloudflare_token(&cf.api_token_path)?;
-        let cfg = CloudflarePublisherConfig::new(cf.zone_id.clone(), token);
+        // The owner lets a publish prune this identity's ended records
+        // and nobody else's.
+        let cfg = CloudflarePublisherConfig::new(cf.zone_id.clone(), token).with_owner(subject);
         let writer = CloudflarePublisher::new(cfg).context("building CloudflarePublisher")?;
         return Ok((Arc::new(writer), true));
     }

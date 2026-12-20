@@ -26,12 +26,19 @@
 //! in one mailbox slot, and a prekey pool is a single name, so writing
 //! over the record already at a name would hide all but the last.
 //!
+//! A delete without a value is refused (`Ok(false)`, nothing removed):
+//! the publisher cannot tell which records at a name are the caller's, and
+//! other senders' manifests share mailbox slot names.
+//!
 //! Cloudflare never removes a record on its own, where a DNSMesh node
 //! drops it when its TTL runs out. So each record carries its end in its
-//! `comment`, and a publish at a name first deletes the records there
-//! whose end has passed. Without that every identity republish and
-//! prekey refresh would add a record for good. Records without such a
-//! comment, written before this, are left alone.
+//! `comment`, with a tag naming its owner when one is configured, and a
+//! publish at a name first deletes the records there that carry this
+//! owner's tag and whose end has passed. Nothing else is ever pruned:
+//! not another owner's records, whose end our clock should not judge, and
+//! not records written before this or without an owner. Chunk records sit
+//! at names unique to one message and are never published to again, so
+//! they are never pruned and still pile up.
 //!
 //! Feature-gated under `cloudflare` so non-cloudflare consumers
 //! (mobile FFI, the standard DnsUpdateWriter path) don't carry the
@@ -66,6 +73,9 @@ pub struct CloudflarePublisherConfig {
     /// HTTP client timeout per request. Defaults to 10 seconds —
     /// matches the Python reference's `dns.query.tcp(... timeout=10)`.
     pub request_timeout: Duration,
+    /// Who publishes, e.g. `alice@example.com`. Only records tagged with
+    /// this owner are ever pruned. `None` prunes nothing.
+    pub owner: Option<String>,
 }
 
 impl std::fmt::Debug for CloudflarePublisherConfig {
@@ -75,6 +85,7 @@ impl std::fmt::Debug for CloudflarePublisherConfig {
             .field("api_token", &"<redacted>")
             .field("api_base", &self.api_base)
             .field("request_timeout", &self.request_timeout)
+            .field("owner", &self.owner)
             .finish()
     }
 }
@@ -87,7 +98,15 @@ impl CloudflarePublisherConfig {
             api_token: Zeroizing::new(api_token.into()),
             api_base: None,
             request_timeout: Duration::from_secs(10),
+            owner: None,
         }
+    }
+
+    /// Set [`Self::owner`].
+    #[must_use]
+    pub fn with_owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = Some(owner.into());
+        self
     }
 }
 
@@ -103,6 +122,8 @@ pub struct CloudflarePublisher {
     /// instance so two concurrent publishes of one value can't both
     /// miss it and add it twice.
     publish_lock: tokio::sync::Mutex<()>,
+    /// The owner's tag in record comments, from [`CloudflarePublisherConfig::owner`].
+    owner_tag: Option<String>,
 }
 
 impl std::fmt::Debug for CloudflarePublisher {
@@ -186,22 +207,47 @@ impl CloudflarePublisher {
             .build()
             .map_err(|e| NetError::InvalidConfig(format!("cloudflare http client: {e}")))?;
 
+        let owner_tag = config.owner.as_deref().map(owner_tag);
         Ok(Self {
             client,
             base_url,
             headers,
             publish_lock: tokio::sync::Mutex::new(()),
+            owner_tag,
         })
     }
 
-    /// Every TXT record at `name`. Wraps Cloudflare's GET
-    /// /dns_records?name=&type=.
+    /// Every TXT record at `name`, across all pages. Wraps Cloudflare's
+    /// GET /dns_records?name=&type=. A page that fails fails the whole
+    /// list: "could not look" must not read as "nothing there".
     async fn find_records(&self, name: &str) -> Result<Vec<DnsRecord>, NetError> {
+        let mut records = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let body = self.list_page(name, page).await?;
+            records.extend(body.result);
+            let total = body.result_info.map_or(1, |info| info.total_pages);
+            if page >= total {
+                return Ok(records);
+            }
+        }
+        Err(NetError::Transport(format!(
+            "cloudflare GET {name}: more than {MAX_PAGES} pages of TXT records"
+        )))
+    }
+
+    async fn list_page(&self, name: &str, page: u32) -> Result<ListResponse, NetError> {
+        let page = page.to_string();
+        let per_page = PAGE_SIZE.to_string();
         let resp = self
             .client
             .get(&self.base_url)
             .headers(self.headers.clone())
-            .query(&[("name", name), ("type", "TXT"), ("per_page", "100")])
+            .query(&[
+                ("name", name),
+                ("type", "TXT"),
+                ("page", page.as_str()),
+                ("per_page", per_page.as_str()),
+            ])
             .send()
             .await
             .map_err(|e| NetError::Transport(format!("cloudflare GET: {e}")))?;
@@ -222,7 +268,7 @@ impl CloudflarePublisher {
                 body.errors
             )));
         }
-        Ok(body.result)
+        Ok(body)
     }
 
     async fn delete_record(&self, name: &str, id: &str) -> Result<(), NetError> {
@@ -252,9 +298,27 @@ impl CloudflarePublisher {
 /// Cloudflare's answer to a record identical to one it already holds.
 const IDENTICAL_RECORD_EXISTS: i64 = 81058;
 
-/// Starts the comment of every record this publisher writes; the rest of
-/// the comment is the unix time after which the record is no longer wanted.
+/// Starts the comment of every record this publisher writes. Then comes the
+/// unix time after which the record is no longer wanted and, when an owner
+/// is configured, ` owner=` and its tag.
 const EXPIRY_COMMENT_PREFIX: &str = "dnsmesh-expires=";
+
+/// Records asked for per page of a listing, and the most pages read.
+const PAGE_SIZE: u32 = 100;
+const MAX_PAGES: u32 = 50;
+
+/// The tag for `owner` in record comments: the first 16 hex characters
+/// of its SHA-256, so comments stay short and do not spell out addresses.
+fn owner_tag(owner: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    Sha256::digest(owner.as_bytes())[..8]
+        .iter()
+        .fold(String::with_capacity(16), |mut tag, byte| {
+            let _ = write!(tag, "{byte:02x}");
+            tag
+        })
+}
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -279,10 +343,11 @@ impl DnsRecordWriter for CloudflarePublisher {
         // next message put there, so it is always the shortest Cloudflare
         // accepts.
         let now = unix_now();
-        let comment = format!(
-            "{EXPIRY_COMMENT_PREFIX}{}",
-            now.saturating_add(u64::from(ttl_seconds))
-        );
+        let end = now.saturating_add(u64::from(ttl_seconds));
+        let comment = match &self.owner_tag {
+            Some(tag) => format!("{EXPIRY_COMMENT_PREFIX}{end} owner={tag}"),
+            None => format!("{EXPIRY_COMMENT_PREFIX}{end}"),
+        };
         let payload = WriteRecord {
             r#type: "TXT",
             name,
@@ -301,7 +366,11 @@ impl DnsRecordWriter for CloudflarePublisher {
         for record in self.find_records(name).await? {
             if record.holds(value) {
                 same = Some(record.id);
-            } else if record.ended(now) {
+            } else if self
+                .owner_tag
+                .as_deref()
+                .is_some_and(|tag| record.ended_and_owned_by(tag, now))
+            {
                 // Not fatal: the value asked for can still be published.
                 if let Err(e) = self.delete_record(name, &record.id).await {
                     tracing::warn!(name, error = %e, "could not delete an ended record");
@@ -341,11 +410,15 @@ impl DnsRecordWriter for CloudflarePublisher {
     }
 
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {
-        // Cloudflare deletes by record ID. With a value only the records
-        // holding it go; without one, every record at the name. Nothing to
-        // delete is success, for idempotent deletes.
+        // Without a value we cannot tell whose records these are: other
+        // senders' manifests share slot names. Refuse, remove nothing.
+        let Some(value) = value else {
+            return Ok(false);
+        };
+        // Cloudflare deletes by record ID: only the records holding the
+        // value go. Nothing to delete is success, for idempotent deletes.
         for record in self.find_records(name).await? {
-            if value.is_none_or(|v| record.holds(v)) {
+            if record.holds(value) {
                 self.delete_record(name, &record.id).await?;
             }
         }
@@ -403,13 +476,16 @@ impl DnsRecord {
                 == Some(value)
     }
 
-    /// Whether this record's recorded end is at or before `now`. A record
-    /// without one was not written with an end and never counts as ended.
-    fn ended(&self, now: u64) -> bool {
+    /// Whether this record carries the owner tag `tag` and a recorded end
+    /// at or before `now`. Anything else, another owner's record or one
+    /// written without an end or owner, never counts.
+    fn ended_and_owned_by(&self, tag: &str, now: u64) -> bool {
         self.comment
             .as_deref()
             .and_then(|c| c.strip_prefix(EXPIRY_COMMENT_PREFIX))
-            .and_then(|t| t.parse::<u64>().ok())
+            .and_then(|rest| rest.strip_suffix(tag))
+            .and_then(|rest| rest.strip_suffix(" owner="))
+            .and_then(|end| end.parse::<u64>().ok())
             .is_some_and(|end| end <= now)
     }
 }
@@ -421,6 +497,18 @@ struct ListResponse {
     errors: Vec<ApiError>,
     #[serde(default)]
     result: Vec<DnsRecord>,
+    #[serde(default)]
+    result_info: Option<ResultInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResultInfo {
+    #[serde(default = "one_page")]
+    total_pages: u32,
+}
+
+fn one_page() -> u32 {
+    1
 }
 
 #[derive(Debug, Deserialize)]
@@ -457,6 +545,7 @@ mod tests {
             api_token: Zeroizing::new("test-token".to_string()),
             api_base: Some(server.uri()),
             request_timeout: Duration::from_secs(5),
+            owner: None,
         }
     }
 
@@ -633,15 +722,18 @@ mod tests {
     }
 
     /// Cloudflare keeps a record until it is deleted, so a publish removes
-    /// the records at that name whose end has passed. Without this every
-    /// identity republish and prekey refresh would add a record for good.
-    /// Records written without an end are left alone.
+    /// this owner's records at that name whose end has passed. Without this
+    /// every identity republish and prekey refresh would add a record for
+    /// good. Another owner's records are never judged by our clock, and
+    /// records written without an owner are left alone.
     #[tokio::test]
-    async fn publish_deletes_records_whose_end_has_passed() {
+    async fn publish_deletes_only_its_own_ended_records() {
         let server = MockServer::start().await;
         let zone_id = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
         let base = format!("/client/v4/zones/{zone_id}/dns_records");
         let now = unix_now();
+        let ours = owner_tag("alice@example.com");
+        let theirs = owner_tag("bob@example.com");
         let record = |id: &str, comment: Option<String>| {
             json!({ "id": id, "name": "alice.example.com", "type": "TXT",
                     "content": format!("value {id}"), "comment": comment })
@@ -652,8 +744,10 @@ mod tests {
                 "success": true,
                 "errors": [],
                 "result": [
-                    record("ended", Some(format!("{EXPIRY_COMMENT_PREFIX}{}", now - 10))),
-                    record("live", Some(format!("{EXPIRY_COMMENT_PREFIX}{}", now + 3600))),
+                    record("ours-ended", Some(format!("{EXPIRY_COMMENT_PREFIX}{} owner={ours}", now - 10))),
+                    record("ours-live", Some(format!("{EXPIRY_COMMENT_PREFIX}{} owner={ours}", now + 3600))),
+                    record("theirs-ended", Some(format!("{EXPIRY_COMMENT_PREFIX}{} owner={theirs}", now - 10))),
+                    record("nobodys-ended", Some(format!("{EXPIRY_COMMENT_PREFIX}{}", now - 10))),
                     record("old", None),
                     record("noted", Some("written by hand".to_string())),
                 ],
@@ -678,20 +772,69 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pub_ = CloudflarePublisher::new(config_for(&server, zone_id)).unwrap();
+        let pub_ =
+            CloudflarePublisher::new(config_for(&server, zone_id).with_owner("alice@example.com"))
+                .unwrap();
         assert!(pub_
             .publish_txt_record("alice.example.com", "new value", 300)
             .await
             .unwrap());
-        let deleted: Vec<String> = server
-            .received_requests()
-            .await
-            .unwrap()
+        let requests = server.received_requests().await.unwrap();
+        let deleted: Vec<String> = requests
             .iter()
             .filter(|r| r.method.as_str() == "DELETE")
             .map(|r| r.url.path().to_string())
             .collect();
-        assert_eq!(deleted, [format!("{base}/ended")]);
+        assert_eq!(deleted, [format!("{base}/ours-ended")]);
+        let post = requests
+            .iter()
+            .find(|r| r.method.as_str() == "POST")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
+        assert!(
+            body["comment"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!(" owner={ours}")),
+            "{body}"
+        );
+    }
+
+    /// With no owner configured nothing is pruned, even a record whose end
+    /// has passed.
+    #[tokio::test]
+    async fn publish_without_an_owner_prunes_nothing() {
+        let server = MockServer::start().await;
+        let zone_id = "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3";
+        let base = format!("/client/v4/zones/{zone_id}/dns_records");
+        let now = unix_now();
+        Mock::given(method("GET"))
+            .and(path(&base))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "errors": [],
+                "result": [{ "id": "e", "content": "old",
+                             "comment": format!("{EXPIRY_COMMENT_PREFIX}{}", now - 10) }],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(&base))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "errors": [],
+                "result": { "id": "new" },
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let pub_ = CloudflarePublisher::new(config_for(&server, zone_id)).unwrap();
+        pub_.publish_txt_record("alice.example.com", "new", 300)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() != "DELETE"));
     }
 
     /// Cloudflare refuses a record identical to one it holds. That value is
@@ -757,38 +900,84 @@ mod tests {
         assert_eq!(deleted, [format!("{base}/drop-id")]);
     }
 
-    /// Without a value every record at the name goes, as with the other
-    /// writers.
+    /// Without a value the publisher cannot tell whose records are at the
+    /// name, so it refuses and removes nothing, without asking Cloudflare.
     #[tokio::test]
-    async fn delete_without_a_value_removes_every_value() {
+    async fn delete_without_a_value_is_refused() {
         let server = MockServer::start().await;
         let zone_id = "aeaeaeaeaeaeaeaeaeaeaeaeaeaeaeae";
         let base = format!("/client/v4/zones/{zone_id}/dns_records");
         mount_records(&server, &base, &[("one", "x"), ("two", "y")]).await;
+
+        let pub_ = CloudflarePublisher::new(config_for(&server, zone_id)).unwrap();
+        assert!(!pub_
+            .delete_txt_record("alice.example.com", None)
+            .await
+            .unwrap());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A value on the second page of a listing is still found.
+    #[tokio::test]
+    async fn delete_finds_a_value_on_a_later_page() {
+        let server = MockServer::start().await;
+        let zone_id = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        let base = format!("/client/v4/zones/{zone_id}/dns_records");
+        for (page, id) in [("1", "p1"), ("2", "p2")] {
+            Mock::given(method("GET"))
+                .and(path(&base))
+                .and(query_param("page", page))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "success": true,
+                    "errors": [],
+                    "result": [{ "id": id, "content": format!("value {id}") }],
+                    "result_info": { "page": page.parse::<u32>().unwrap(), "total_pages": 2 },
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
         Mock::given(method("DELETE"))
+            .and(path(format!("{base}/p2")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "success": true,
                 "errors": [],
             })))
-            .expect(2)
+            .expect(1)
             .mount(&server)
             .await;
 
         let pub_ = CloudflarePublisher::new(config_for(&server, zone_id)).unwrap();
         assert!(pub_
-            .delete_txt_record("alice.example.com", None)
+            .delete_txt_record("alice.example.com", Some("value p2"))
             .await
             .unwrap());
-        let mut deleted: Vec<String> = server
-            .received_requests()
+    }
+
+    /// A listing that never ends is an error, not a partial answer.
+    #[tokio::test]
+    async fn a_listing_past_the_page_bound_is_an_error() {
+        let server = MockServer::start().await;
+        let zone_id = "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2";
+        let base = format!("/client/v4/zones/{zone_id}/dns_records");
+        Mock::given(method("GET"))
+            .and(path(&base))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "errors": [],
+                "result": [{ "id": "x", "content": "other" }],
+                "result_info": { "total_pages": MAX_PAGES + 1 },
+            })))
+            .expect(u64::from(MAX_PAGES))
+            .mount(&server)
+            .await;
+
+        let pub_ = CloudflarePublisher::new(config_for(&server, zone_id)).unwrap();
+        let err = pub_
+            .delete_txt_record("alice.example.com", Some("v"))
             .await
-            .unwrap()
-            .iter()
-            .filter(|r| r.method.as_str() == "DELETE")
-            .map(|r| r.url.path().to_string())
-            .collect();
-        deleted.sort();
-        assert_eq!(deleted, [format!("{base}/one"), format!("{base}/two")]);
+            .unwrap_err();
+        assert!(format!("{err}").contains("pages"), "{err}");
     }
 
     #[tokio::test]
@@ -815,7 +1004,7 @@ mod tests {
 
         let pub_ = CloudflarePublisher::new(config_for(&server, zone_id)).unwrap();
         assert!(
-            pub_.delete_txt_record("alice.example.com", None)
+            pub_.delete_txt_record("alice.example.com", Some("v=dmp1;…"))
                 .await
                 .unwrap(),
             "delete of absent record returns Ok(true) (idempotent)",
@@ -904,6 +1093,7 @@ mod tests {
                 api_token: Zeroizing::new("t".to_string()),
                 api_base: None,
                 request_timeout: Duration::from_secs(1),
+                owner: None,
             };
             let err = CloudflarePublisher::new(cfg).unwrap_err();
             assert!(
@@ -923,6 +1113,7 @@ mod tests {
             api_token: Zeroizing::new("test-token".to_string()),
             api_base: Some("http://api.cloudflare.com".to_string()),
             request_timeout: Duration::from_secs(1),
+            owner: None,
         };
         let err = CloudflarePublisher::new(cfg).unwrap_err();
         assert!(
@@ -945,17 +1136,19 @@ mod tests {
     }
 
     #[test]
-    fn only_a_recorded_end_that_has_passed_counts_as_ended() {
+    fn only_an_ended_record_of_this_owner_counts() {
         let record = |comment: Option<&str>| DnsRecord {
             id: "x".into(),
             content: "v".into(),
             comment: comment.map(str::to_string),
         };
-        assert!(record(Some("dnsmesh-expires=100")).ended(100));
-        assert!(!record(Some("dnsmesh-expires=101")).ended(100));
-        assert!(!record(None).ended(100));
-        assert!(!record(Some("dnsmesh-expires=soon")).ended(100));
-        assert!(!record(Some("100")).ended(100));
+        assert!(record(Some("dnsmesh-expires=100 owner=aa")).ended_and_owned_by("aa", 100));
+        assert!(!record(Some("dnsmesh-expires=101 owner=aa")).ended_and_owned_by("aa", 100));
+        assert!(!record(Some("dnsmesh-expires=100 owner=bb")).ended_and_owned_by("aa", 100));
+        assert!(!record(Some("dnsmesh-expires=100 owner=xaa")).ended_and_owned_by("aa", 100));
+        assert!(!record(Some("dnsmesh-expires=100")).ended_and_owned_by("aa", 100));
+        assert!(!record(None).ended_and_owned_by("aa", 100));
+        assert!(!record(Some("dnsmesh-expires=soon owner=aa")).ended_and_owned_by("aa", 100));
     }
 
     #[tokio::test]
