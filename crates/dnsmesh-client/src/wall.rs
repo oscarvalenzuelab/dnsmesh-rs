@@ -4,13 +4,12 @@
 //! signature, then checks that the signing key is the one the author's identity record
 //! publishes, so a valid signature by some other key is not accepted as the author's.
 
-use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dnsmesh_core::crypto::ED25519_KEY_LEN;
 use dnsmesh_core::identity::{identity_domain, IdentityRecord};
 use dnsmesh_core::wall::{is_wall_username, wall_rrset_name, wall_text_problem, WallPost};
-use parking_lot::Mutex;
 use rand_core::{OsRng, RngCore};
 
 use crate::client::DmpClient;
@@ -19,17 +18,7 @@ use crate::error::ClientError;
 /// TTL applied to a wall post TXT publish.
 pub const WALL_TTL_SECONDS: u32 = 300;
 
-/// How long an author's signing key is trusted from the cache.
-const IDENTITY_CACHE_TTL: Duration = Duration::from_secs(300);
-
-/// Most authors the identity cache holds.
-const IDENTITY_CACHE_MAX: usize = 1024;
-
 type Spk = [u8; ED25519_KEY_LEN];
-
-/// Author signing keys by `(username, zone)`, with the time each was read.
-#[derive(Default)]
-pub(crate) struct IdentityCache(Mutex<HashMap<(String, String), (Instant, Spk)>>);
 
 /// The zone as a node compares it: trimmed, no trailing dots, ASCII lowercase.
 fn normalize_zone(zone: &str) -> String {
@@ -90,10 +79,12 @@ impl DmpClient {
 
     /// Remove one of this client's own posts, by its exact wire value.
     ///
-    /// Refuses unless the wire parses and names this client's username and signing key.
+    /// Refuses unless the wire parses and names this client's username, zone and signing key.
     pub async fn delete_wall_post(&self, wire: &str) -> Result<(), ClientError> {
         let mine = WallPost::parse_and_verify(wire).is_some_and(|p| {
-            p.username == self.username && p.ed25519_spk == self.crypto.signing_public_key_bytes()
+            p.username == self.username
+                && p.zone == normalize_zone(&self.domain)
+                && p.ed25519_spk == self.crypto.signing_public_key_bytes()
         });
         if !mine {
             return Err(ClientError::NotYourWallPost);
@@ -112,9 +103,9 @@ impl DmpClient {
     ///
     /// `Ok(None)` for anything that is not a valid post by the key its author publishes: a bad
     /// signature, a username the wall refuses, an empty zone, no identity, a different key, or
-    /// an identity answer that names two keys at its newest timestamp. The author's key is
-    /// cached for five minutes; a mismatch against a cached key is looked up once more
-    /// uncached, so a rotated key is picked up.
+    /// an identity answer that names two keys at its newest timestamp. The author's current
+    /// identity is looked up on every call, so a rotated or withdrawn key stops verifying at
+    /// once.
     ///
     /// The identity is checked in the zone the post itself names. A caller must also check that
     /// this zone is the one it fetched the post from; a post copied from another zone's wall
@@ -126,20 +117,8 @@ impl DmpClient {
         if !is_wall_username(&post.username) || post.zone.is_empty() {
             return Ok(None);
         }
-        let key = (post.username.clone(), post.zone.clone());
-        let cached = self.wall_identity_cache.fresh(&key);
-        if cached == Some(post.ed25519_spk) {
-            return Ok(Some(post));
-        }
-        // Not cached, expired, or cached under a different key: one uncached lookup.
         let published = self.lookup_identity_spk(&post.username, &post.zone).await?;
-        match published {
-            Some(spk) => {
-                self.wall_identity_cache.store(key, spk);
-                Ok((spk == post.ed25519_spk).then_some(post))
-            }
-            None => Ok(None),
-        }
+        Ok((published == Some(post.ed25519_spk)).then_some(post))
     }
 
     /// The signing key an author's identity RRset publishes, or `None` when there is no
@@ -172,23 +151,6 @@ impl DmpClient {
         } else {
             Ok(None)
         }
-    }
-}
-
-impl IdentityCache {
-    fn fresh(&self, key: &(String, String)) -> Option<Spk> {
-        let guard = self.0.lock();
-        let (at, spk) = guard.get(key)?;
-        (at.elapsed() < IDENTITY_CACHE_TTL).then_some(*spk)
-    }
-
-    fn store(&self, key: (String, String), spk: Spk) {
-        let mut map = self.0.lock();
-        map.retain(|_, (at, _)| at.elapsed() < IDENTITY_CACHE_TTL);
-        if map.len() >= IDENTITY_CACHE_MAX && !map.contains_key(&key) {
-            map.clear();
-        }
-        map.insert(key, (Instant::now(), spk));
     }
 }
 
@@ -235,6 +197,7 @@ mod tests {
         inner: Arc<InMemoryDnsStore>,
         answer: bool,
         ttls: Mutex<Vec<u32>>,
+        calls: AtomicUsize,
     }
 
     #[async_trait]
@@ -245,6 +208,7 @@ mod tests {
             value: &str,
             ttl_seconds: u32,
         ) -> Result<bool, NetError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             self.ttls.lock().push(ttl_seconds);
             if self.answer {
                 self.inner
@@ -259,6 +223,7 @@ mod tests {
             name: &str,
             value: Option<&str>,
         ) -> Result<bool, NetError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             if self.answer {
                 self.inner.delete_txt_record(name, value).await
             } else {
@@ -277,6 +242,7 @@ mod tests {
             inner: store.clone(),
             answer,
             ttls: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
         });
         let c = DmpClient::new(DmpClientConfig {
             username: name.to_string(),
@@ -371,7 +337,7 @@ mod tests {
         let store = Arc::new(InMemoryDnsStore::new());
         let (alice, writer) = client_with_writer("alice", "mesh.local", store.clone(), true).await;
         let (post, wire) = alice.publish_wall_post("hi", 280).await.unwrap();
-        assert_eq!(*writer.ttls.lock(), vec![WALL_TTL_SECONDS]);
+        assert_eq!(*writer.ttls.lock(), vec![300]);
         assert_eq!(rrset(&store, &alice).await, vec![wire.clone()]);
         assert_eq!(post.text, "hi");
         assert_eq!(post.username, "alice");
@@ -473,31 +439,6 @@ mod tests {
         assert!(bob.verify_wall_post(&forged).await.unwrap().is_none());
     }
 
-    #[test]
-    fn the_identity_cache_is_bounded() {
-        let cache = IdentityCache::default();
-        for i in 0..(IDENTITY_CACHE_MAX + 10) {
-            cache.store((format!("u{i}"), "z".into()), [1; 32]);
-        }
-        assert!(cache.0.lock().len() <= IDENTITY_CACHE_MAX);
-        let last = format!("u{}", IDENTITY_CACHE_MAX + 9);
-        assert!(cache.fresh(&(last, "z".into())).is_some());
-    }
-
-    #[test]
-    fn expired_entries_are_pruned_on_store() {
-        let cache = IdentityCache::default();
-        let old = Instant::now()
-            .checked_sub(IDENTITY_CACHE_TTL + Duration::from_secs(1))
-            .unwrap();
-        cache
-            .0
-            .lock()
-            .insert(("old".into(), "z".into()), (old, [1; 32]));
-        cache.store(("new".into(), "z".into()), [2; 32]);
-        assert_eq!(cache.0.lock().len(), 1);
-    }
-
     #[tokio::test]
     async fn delete_removes_only_that_value() {
         let store = Arc::new(InMemoryDnsStore::new());
@@ -528,25 +469,6 @@ mod tests {
         let (_, forged) = post_by(&crypto(5), "alice", "mesh.local", "x");
         let err = alice.delete_wall_post(&forged).await.unwrap_err();
         assert!(matches!(err, ClientError::NotYourWallPost));
-    }
-
-    #[tokio::test]
-    async fn verify_accepts_and_caches() {
-        let store = Arc::new(InMemoryDnsStore::new());
-        let alice = make_client("alice", store.clone()).await;
-        alice.publish_identity(false).await.unwrap();
-        let (_, one) = alice.publish_wall_post("one", 280).await.unwrap();
-        let (_, two) = alice.publish_wall_post("two", 280).await.unwrap();
-        let (bob, reads) = counting_client("bob", store).await;
-        assert_eq!(
-            bob.verify_wall_post(&one).await.unwrap().unwrap().text,
-            "one"
-        );
-        assert_eq!(
-            bob.verify_wall_post(&two).await.unwrap().unwrap().text,
-            "two"
-        );
-        assert_eq!(reads.queries.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -600,54 +522,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn key_rotation_is_found_by_one_uncached_lookup() {
+    async fn verify_looks_up_the_current_identity_every_time() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let alice = make_client("alice", store.clone()).await;
+        alice.publish_identity(false).await.unwrap();
+        let (_, one) = alice.publish_wall_post("one", 280).await.unwrap();
+        let (_, two) = alice.publish_wall_post("two", 280).await.unwrap();
+        let (bob, reads) = counting_client("bob", store).await;
+        assert_eq!(
+            bob.verify_wall_post(&one).await.unwrap().unwrap().text,
+            "one"
+        );
+        assert_eq!(
+            bob.verify_wall_post(&two).await.unwrap().unwrap().text,
+            "two"
+        );
+        assert_eq!(reads.queries.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_old_key_post_is_none_right_after_the_identity_rotates() {
         let store = Arc::new(InMemoryDnsStore::new());
         let (old, new) = (crypto(5), crypto(6));
         publish_identity_for(&store, &old, "alice", 1000).await;
         let (_, old_post) = post_by(&old, "alice", "mesh.local", "old");
         let (_, new_post) = post_by(&new, "alice", "mesh.local", "new");
-        let (bob, reads) = counting_client("bob", store.clone()).await;
+        let bob = make_client("bob", store.clone()).await;
         assert!(bob.verify_wall_post(&old_post).await.unwrap().is_some());
-        assert_eq!(reads.queries.load(Ordering::SeqCst), 1);
-        // alice rotates; bob still holds the old key in cache
         publish_identity_for(&store, &new, "alice", 2000).await;
-        let got = bob.verify_wall_post(&new_post).await.unwrap();
-        assert_eq!(got.unwrap().text, "new");
-        assert_eq!(reads.queries.load(Ordering::SeqCst), 2);
-        // the new key is now cached
+        assert!(bob.verify_wall_post(&old_post).await.unwrap().is_none());
         assert!(bob.verify_wall_post(&new_post).await.unwrap().is_some());
-        assert_eq!(reads.queries.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
-    async fn a_mismatch_looks_up_once_and_still_fails() {
+    async fn delete_refuses_same_name_and_key_from_another_zone() {
         let store = Arc::new(InMemoryDnsStore::new());
-        publish_identity_for(&store, &crypto(5), "alice", 1000).await;
-        let (_, forged) = post_by(&crypto(7), "alice", "mesh.local", "fake");
-        let (bob, reads) = counting_client("bob", store).await;
-        assert!(bob.verify_wall_post(&forged).await.unwrap().is_none());
-        assert_eq!(reads.queries.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn a_cached_key_older_than_five_minutes_is_looked_up_again() {
-        let store = Arc::new(InMemoryDnsStore::new());
-        let c = crypto(5);
-        publish_identity_for(&store, &c, "alice", 1000).await;
-        let (_, wire) = post_by(&c, "alice", "mesh.local", "x");
-        let (bob, reads) = counting_client("bob", store).await;
-        assert!(bob.verify_wall_post(&wire).await.unwrap().is_some());
-        {
-            let mut cache = bob.wall_identity_cache.0.lock();
-            let entry = cache
-                .get_mut(&("alice".to_string(), "mesh.local".to_string()))
-                .unwrap();
-            entry.0 = Instant::now()
-                .checked_sub(IDENTITY_CACHE_TTL + Duration::from_secs(1))
-                .unwrap();
-        }
-        assert!(bob.verify_wall_post(&wire).await.unwrap().is_some());
-        assert_eq!(reads.queries.load(Ordering::SeqCst), 2);
+        let (alice, writer) = client_with_writer("alice", "mesh.local", store.clone(), true).await;
+        let (_, wire) = post_by(&alice.crypto, "alice", "other.example", "x");
+        let err = alice.delete_wall_post(&wire).await.unwrap_err();
+        assert!(matches!(err, ClientError::NotYourWallPost));
+        assert_eq!(writer.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

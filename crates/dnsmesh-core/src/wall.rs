@@ -186,7 +186,8 @@ impl WallPost {
 
     /// Parse a wall TXT value; `None` on malformed input or a bad signature.
     ///
-    /// The signature is checked against the embedded `ed25519_spk` only.
+    /// The signature is checked against the embedded `ed25519_spk` only. Base64 is decoded
+    /// strictly: excess `=` padding is rejected too (the node never produces it).
     #[must_use]
     pub fn parse_and_verify(wire: &str) -> Option<Self> {
         let payload = wire.strip_prefix(RECORD_PREFIX)?;
@@ -288,7 +289,7 @@ mod tests {
     #[test]
     fn wrong_prefix_none() {
         let wire = post("hello").sign(&crypto()).unwrap();
-        let other = wire.replace("t=wall", "t=identity");
+        let other = wire.replace("t=wall", "t=mall");
         assert!(WallPost::parse_and_verify(&other).is_none());
         assert!(WallPost::parse_and_verify("garbage").is_none());
     }
