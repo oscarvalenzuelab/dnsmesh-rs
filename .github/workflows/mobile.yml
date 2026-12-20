@@ -55,9 +55,35 @@ jobs:
             exit 1
           fi
 
+  # Create the release once, as a draft, before either platform job can try
+  # to. Both jobs used to finish with their own create call against the same
+  # tag, which is the race that cost cli-v0.4.0 its macOS binary in
+  # release.yml. With the release guaranteed to exist, each platform job only
+  # attaches its assets. It stays a draft until `publish` has seen every
+  # platform job succeed, so a failed build never leaves a release that looks
+  # complete with an asset missing.
+  create_release:
+    name: create draft release
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$REPO" --title "$TAG" \
+            --generate-notes --draft --verify-tag
+
   ios:
     name: iOS xcframework
-    needs: validate
+    needs: [validate, create_release]
     runs-on: macos-14
     env:
       VERSION: ${{ needs.validate.outputs.version }}
@@ -173,15 +199,14 @@ jobs:
           ls -la dist/
 
       - name: Upload to GH Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          draft: false
-          prerelease: false
-          fail_on_unmatched_files: true
-          files: |
-            dist/*.zip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s failglob
+          gh release upload "$TAG" --repo "$REPO" --clobber dist/*.zip
 
   # Android path is intentionally minimal for M6 — see CONTRIBUTING.md and the
   # M6 plan note: "prefer correctness over completeness". This builds the four
@@ -191,7 +216,7 @@ jobs:
   # consumer-rules.pro.
   android:
     name: Android aar
-    needs: validate
+    needs: [validate, create_release]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.validate.outputs.version }}
@@ -270,13 +295,29 @@ jobs:
           ls -la dist/
 
       - name: Upload to GH Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          draft: false
-          prerelease: false
-          fail_on_unmatched_files: true
-          files: |
-            dist/dnsmesh-ffi-*.aar
-            dist/dnsmesh-android-*.zip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s failglob
+          gh release upload "$TAG" --repo "$REPO" --clobber dist/dnsmesh-ffi-*.aar dist/dnsmesh-android-*.zip
+
+  # Publish only once both platforms have uploaded. If either job fails or is
+  # cancelled this job is skipped and the release stays a draft, invisible to
+  # anyone without write access. Re-running the failed job re-runs this one.
+  publish:
+    name: publish release
+    needs: [create_release, ios, android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark release as published
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --repo "$REPO" --draft=false
+          gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name'
