@@ -22,11 +22,19 @@ pub const WALL_TTL_SECONDS: u32 = 300;
 /// How long an author's signing key is trusted from the cache.
 const IDENTITY_CACHE_TTL: Duration = Duration::from_secs(300);
 
+/// Most authors the identity cache holds.
+const IDENTITY_CACHE_MAX: usize = 1024;
+
 type Spk = [u8; ED25519_KEY_LEN];
 
 /// Author signing keys by `(username, zone)`, with the time each was read.
 #[derive(Default)]
 pub(crate) struct IdentityCache(Mutex<HashMap<(String, String), (Instant, Spk)>>);
+
+/// The zone as a node compares it: trimmed, no trailing dots, ASCII lowercase.
+fn normalize_zone(zone: &str) -> String {
+    zone.trim().trim_end_matches('.').to_ascii_lowercase()
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -40,6 +48,10 @@ impl DmpClient {
     /// `max_chars` is the node's policy limit. Returns the post and its wire value, which is
     /// what [`DmpClient::delete_wall_post`] takes. A username the wall rule refuses fails here,
     /// because a node would refuse the post anyway.
+    ///
+    /// The post names this client's domain normalized (trimmed, trailing dots removed,
+    /// lowercased). That domain must equal the zone the client's writer publishes to, which is
+    /// the zone the node serves; otherwise the node refuses the post.
     pub async fn publish_wall_post(
         &self,
         text: &str,
@@ -53,18 +65,19 @@ impl DmpClient {
         if let Some(problem) = wall_text_problem(text, max_chars) {
             return Err(ClientError::InvalidWallPost(problem));
         }
+        let zone = normalize_zone(&self.domain);
         let mut post_id = [0u8; 16];
         OsRng.fill_bytes(&mut post_id);
         let post = WallPost {
             post_id,
             ts: now_secs(),
             username: self.username.clone(),
-            zone: self.domain.clone(),
+            zone: zone.clone(),
             ed25519_spk: self.crypto.signing_public_key_bytes(),
             text: text.to_string(),
         };
         let wire = post.sign(&self.crypto)?;
-        let name = wall_rrset_name(&self.username, &self.domain);
+        let name = wall_rrset_name(&self.username, &zone);
         let ok = self
             .writer
             .publish_txt_record(&name, &wire, WALL_TTL_SECONDS)
@@ -85,8 +98,13 @@ impl DmpClient {
         if !mine {
             return Err(ClientError::NotYourWallPost);
         }
-        let name = wall_rrset_name(&self.username, &self.domain);
-        self.writer.delete_txt_record(&name, Some(wire)).await?;
+        let name = wall_rrset_name(&self.username, &normalize_zone(&self.domain));
+        if !self.writer.delete_txt_record(&name, Some(wire)).await? {
+            return Err(ClientError::PublishFailed {
+                kind: "wall-delete",
+                name,
+            });
+        }
         Ok(())
     }
 
@@ -97,6 +115,10 @@ impl DmpClient {
     /// an identity answer that names two keys at its newest timestamp. The author's key is
     /// cached for five minutes; a mismatch against a cached key is looked up once more
     /// uncached, so a rotated key is picked up.
+    ///
+    /// The identity is checked in the zone the post itself names. A caller must also check that
+    /// this zone is the one it fetched the post from; a post copied from another zone's wall
+    /// is otherwise judged on its own claim.
     pub async fn verify_wall_post(&self, wire: &str) -> Result<Option<WallPost>, ClientError> {
         let Some(post) = WallPost::parse_and_verify(wire) else {
             return Ok(None);
@@ -161,7 +183,12 @@ impl IdentityCache {
     }
 
     fn store(&self, key: (String, String), spk: Spk) {
-        self.0.lock().insert(key, (Instant::now(), spk));
+        let mut map = self.0.lock();
+        map.retain(|_, (at, _)| at.elapsed() < IDENTITY_CACHE_TTL);
+        if map.len() >= IDENTITY_CACHE_MAX && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, (Instant::now(), spk));
     }
 }
 
@@ -178,6 +205,7 @@ mod tests {
     use dnsmesh_core::identity::make_record;
     use dnsmesh_core::wall::{WallTextProblem, RECORD_PREFIX};
     use dnsmesh_net::{DnsRecordReader, DnsRecordWriter, InMemoryDnsStore, NetError};
+    use parking_lot::Mutex;
 
     use crate::client::DmpClientConfig;
 
@@ -200,6 +228,69 @@ mod tests {
             s.push(b'.');
         }
         s
+    }
+
+    /// Writer that records TTLs and answers every call with `answer`.
+    struct StubWriter {
+        inner: Arc<InMemoryDnsStore>,
+        answer: bool,
+        ttls: Mutex<Vec<u32>>,
+    }
+
+    #[async_trait]
+    impl DnsRecordWriter for StubWriter {
+        async fn publish_txt_record(
+            &self,
+            name: &str,
+            value: &str,
+            ttl_seconds: u32,
+        ) -> Result<bool, NetError> {
+            self.ttls.lock().push(ttl_seconds);
+            if self.answer {
+                self.inner
+                    .publish_txt_record(name, value, ttl_seconds)
+                    .await
+            } else {
+                Ok(false)
+            }
+        }
+        async fn delete_txt_record(
+            &self,
+            name: &str,
+            value: Option<&str>,
+        ) -> Result<bool, NetError> {
+            if self.answer {
+                self.inner.delete_txt_record(name, value).await
+            } else {
+                Ok(false)
+            }
+        }
+    }
+
+    async fn client_with_writer(
+        name: &str,
+        domain: &str,
+        store: Arc<InMemoryDnsStore>,
+        answer: bool,
+    ) -> (DmpClient, Arc<StubWriter>) {
+        let writer = Arc::new(StubWriter {
+            inner: store.clone(),
+            answer,
+            ttls: Mutex::new(Vec::new()),
+        });
+        let c = DmpClient::new(DmpClientConfig {
+            username: name.to_string(),
+            passphrase: format!("passphrase-for-{name}"),
+            domain: domain.to_string(),
+            kdf_salt: Some(salt(name)),
+            db_path: None,
+            writer: writer.clone(),
+            reader: store,
+            rotation_chain_enabled: false,
+        })
+        .await
+        .unwrap();
+        (c, writer)
     }
 
     async fn make_client(name: &str, store: Arc<InMemoryDnsStore>) -> DmpClient {
@@ -278,8 +369,9 @@ mod tests {
     #[tokio::test]
     async fn publish_then_read_back() {
         let store = Arc::new(InMemoryDnsStore::new());
-        let alice = make_client("alice", store.clone()).await;
+        let (alice, writer) = client_with_writer("alice", "mesh.local", store.clone(), true).await;
         let (post, wire) = alice.publish_wall_post("hi", 280).await.unwrap();
+        assert_eq!(*writer.ttls.lock(), vec![WALL_TTL_SECONDS]);
         assert_eq!(rrset(&store, &alice).await, vec![wire.clone()]);
         assert_eq!(post.text, "hi");
         assert_eq!(post.username, "alice");
@@ -314,6 +406,96 @@ mod tests {
         let err = alice.publish_wall_post("hi", 280).await.unwrap_err();
         assert!(matches!(err, ClientError::WallUsernameNotAllowed { .. }));
         assert!(rrset(&store, &alice).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_declines_is_an_error_on_publish_and_delete() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let (alice, _) = client_with_writer("alice", "mesh.local", store.clone(), false).await;
+        let err = alice.publish_wall_post("hi", 280).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ClientError::PublishFailed { kind: "wall", .. }
+        ));
+        let (_, wire) = post_by(&alice.crypto, "alice", "mesh.local", "x");
+        let err = alice.delete_wall_post(&wire).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ClientError::PublishFailed {
+                kind: "wall-delete",
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_zone_is_normalized_for_the_post_and_its_owner_name() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let (alice, _) = client_with_writer("alice", " Mesh.Example. ", store.clone(), true).await;
+        let (post, wire) = alice.publish_wall_post("hi", 280).await.unwrap();
+        assert_eq!(post.zone, "mesh.example");
+        let name = wall_rrset_name("alice", "mesh.example");
+        assert_eq!(
+            store.query_txt_record(&name).await.unwrap().unwrap(),
+            vec![wire.clone()]
+        );
+        alice.delete_wall_post(&wire).await.unwrap();
+        assert!(store.query_txt_record(&name).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_own_key_under_another_username() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let alice = make_client("alice", store.clone()).await;
+        let (_, wire) = post_by(&alice.crypto, "bob", "mesh.local", "x");
+        let err = alice.delete_wall_post(&wire).await.unwrap_err();
+        assert!(matches!(err, ClientError::NotYourWallPost));
+    }
+
+    #[tokio::test]
+    async fn an_identity_for_another_username_at_the_name_is_ignored() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let (a, m) = (crypto(5), crypto(6));
+        publish_identity_for(&store, &a, "alice", 1000).await;
+        // a newer, validly signed record for someone else, planted at alice's name
+        let wire = make_record(&m, "mallory", Some(3000), &[1])
+            .unwrap()
+            .sign(&m)
+            .unwrap();
+        store
+            .publish_txt_record(&identity_domain("alice", "mesh.local"), &wire, 3600)
+            .await
+            .unwrap();
+        let bob = make_client("bob", store).await;
+        let (_, post) = post_by(&a, "alice", "mesh.local", "x");
+        assert!(bob.verify_wall_post(&post).await.unwrap().is_some());
+        let (_, forged) = post_by(&m, "alice", "mesh.local", "x");
+        assert!(bob.verify_wall_post(&forged).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn the_identity_cache_is_bounded() {
+        let cache = IdentityCache::default();
+        for i in 0..(IDENTITY_CACHE_MAX + 10) {
+            cache.store((format!("u{i}"), "z".into()), [1; 32]);
+        }
+        assert!(cache.0.lock().len() <= IDENTITY_CACHE_MAX);
+        let last = format!("u{}", IDENTITY_CACHE_MAX + 9);
+        assert!(cache.fresh(&(last, "z".into())).is_some());
+    }
+
+    #[test]
+    fn expired_entries_are_pruned_on_store() {
+        let cache = IdentityCache::default();
+        let old = Instant::now()
+            .checked_sub(IDENTITY_CACHE_TTL + Duration::from_secs(1))
+            .unwrap();
+        cache
+            .0
+            .lock()
+            .insert(("old".into(), "z".into()), (old, [1; 32]));
+        cache.store(("new".into(), "z".into()), [2; 32]);
+        assert_eq!(cache.0.lock().len(), 1);
     }
 
     #[tokio::test]
@@ -392,6 +574,15 @@ mod tests {
         assert!(bob.verify_wall_post(&wire).await.unwrap().is_none());
         // a validly signed post with an empty zone
         publish_identity_for(&store, &c, "alice", 10).await;
+        // ...and a verifying identity for alice exists at the name an empty zone maps to
+        let at_empty = make_record(&c, "alice", Some(10), &[1])
+            .unwrap()
+            .sign(&c)
+            .unwrap();
+        store
+            .publish_txt_record(&identity_domain("alice", ""), &at_empty, 3600)
+            .await
+            .unwrap();
         let (_, wire) = post_by(&c, "alice", "mesh.local", "x");
         let raw = B64
             .decode(wire.strip_prefix(RECORD_PREFIX).unwrap())
