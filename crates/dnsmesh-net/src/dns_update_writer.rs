@@ -173,6 +173,45 @@ impl DnsUpdateWriter {
         ))
     }
 
+    /// Build one UPDATE message that makes the TXT RRset at `name` hold
+    /// exactly `values`.
+    ///
+    /// RFC 2136 §3.4.2.6 applies the update section in order and as a unit,
+    /// so an RRset delete (§2.5.2) followed by the adds (§2.5.1) is an atomic
+    /// replace: no moment exists where the name resolves empty. Doing it as
+    /// two messages instead would leave a window in which an identity has no
+    /// published prekeys, and a sender arriving in that window gets nothing.
+    ///
+    /// `values` empty just clears the RRset.
+    fn build_replace_message(
+        &self,
+        name: &str,
+        values: &[String],
+        ttl: u32,
+    ) -> Result<Message, NetError> {
+        let owner = parse_owner(name)?;
+        if !self.zone.zone_of(&owner) {
+            return Err(NetError::InvalidName {
+                name: name.to_string(),
+                reason: format!("name is not within zone {}", self.zone),
+            });
+        }
+        let gone = Record::from_rdata(owner.clone(), 0, RData::Update0(RecordType::TXT));
+        let mut message =
+            hickory_proto::op::update_message::delete_rrset(gone, self.zone.clone(), true);
+        // `txt_strings` splits anything over 255 bytes into several
+        // character-strings, the same way the additive path does.
+        let adds: Vec<Record> = values
+            .iter()
+            .map(|value| {
+                let txt = TXT::new(txt_strings(value));
+                Record::from_rdata(owner.clone(), ttl, RData::TXT(txt))
+            })
+            .collect();
+        hickory_proto::op::UpdateMessage::add_updates(&mut message, adds);
+        Ok(message)
+    }
+
     /// Build the in-memory UPDATE message for a TXT delete (whole RRset
     /// or specific RR). Pulled out for testability — see
     /// [`Self::build_publish_message`].
@@ -436,6 +475,26 @@ impl DnsRecordWriter for DnsUpdateWriter {
             Err(e) => return Err(e),
         };
         self.send(message, "add", name).await
+    }
+
+    async fn replace_txt_rrset(
+        &self,
+        name: &str,
+        values: &[String],
+        ttl_seconds: u32,
+    ) -> Result<bool, NetError> {
+        let message = match self.build_replace_message(name, values, ttl_seconds) {
+            Ok(msg) => msg,
+            Err(e) => {
+                tracing::warn!(
+                    "DNS UPDATE replace for {} aborted: could not assemble: {}",
+                    name,
+                    e
+                );
+                return Ok(false);
+            }
+        };
+        self.send(message, "replace", name).await
     }
 
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {

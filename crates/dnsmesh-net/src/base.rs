@@ -31,6 +31,49 @@ pub trait DnsRecordWriter: Send + Sync {
     /// should pass `value`: names such as mailbox slots hold other people's
     /// records too.
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError>;
+
+    /// Make the TXT RRset at `name` hold exactly `values`, and nothing else.
+    ///
+    /// Use this for an RRset a single identity owns outright — its identity
+    /// record and its prekey pool. Do NOT use it for mailbox slots, chunks or
+    /// claims: several senders share those owner names, and replacing one
+    /// would delete other people's mail.
+    ///
+    /// The difference matters because [`Self::publish_txt_record`] is
+    /// deliberately additive (RFC 2136 §2.5.1), which is right for shared
+    /// names and wrong for owned ones: republishing an owned RRset with it
+    /// leaves every earlier value in place. A prekey whose private half has
+    /// since been dropped then stays advertised, and every message encrypted
+    /// to it is undecryptable and silently lost.
+    ///
+    /// The default implementation deletes the whole RRset and then appends
+    /// each value, which leaves a brief window with the name empty.
+    /// Implementations that can do it in one transaction should override it.
+    /// An empty `values` just clears the RRset.
+    async fn replace_txt_rrset(
+        &self,
+        name: &str,
+        values: &[String],
+        ttl_seconds: u32,
+    ) -> Result<bool, NetError> {
+        // A writer that cannot delete a whole RRset (Cloudflare returns
+        // `Ok(false)`) still gets the adds, so it degrades to today's
+        // additive behaviour rather than failing the publish outright.
+        let cleared = self.delete_txt_record(name, None).await?;
+        if !cleared {
+            tracing::warn!(
+                name,
+                "replace_txt_rrset: could not clear the RRset; falling back to additive \
+                 publish, so stale values may remain"
+            );
+        }
+        for value in values {
+            if !self.publish_txt_record(name, value, ttl_seconds).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Query TXT records via a resolver.

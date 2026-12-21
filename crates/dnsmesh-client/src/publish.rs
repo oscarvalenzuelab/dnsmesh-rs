@@ -32,9 +32,17 @@ impl DmpClient {
         let record = make_record(&self.crypto, &self.username, None, versions)?;
         let wire = record.sign(&self.crypto)?;
         let name = identity_domain(&self.username, &self.domain);
+        // Replace, never append. An identity owns this name outright, so a
+        // republish must leave exactly one record: appending stacked seven
+        // copies of one identity at a single name in a day, and a resolver
+        // handing a sender the stale one points them at superseded keys.
         let ok = self
             .writer
-            .publish_txt_record(&name, &wire, DEFAULT_IDENTITY_TTL_SECONDS)
+            .replace_txt_rrset(
+                &name,
+                std::slice::from_ref(&wire),
+                DEFAULT_IDENTITY_TTL_SECONDS,
+            )
             .await?;
         if !ok {
             return Err(ClientError::PublishFailed {
@@ -68,20 +76,34 @@ impl DmpClient {
         // safest behaviour we can offer here.
         let ttl_u32 = u32::try_from(ttl).unwrap_or(u32::MAX);
 
-        let mut published: u32 = 0;
+        // Sign and store first, publish second. A prekey advertised without
+        // its private half can never be opened: a sender picks it, encrypts
+        // to it, and the message is dropped in silence forever. Recording the
+        // wire before the write risks only the harmless direction — a private
+        // key nobody uses.
         for entry in pool {
             let wire = entry.prekey.sign(&self.crypto)?;
-            let ok = self
-                .writer
-                .publish_txt_record(&name, &wire, ttl_u32)
-                .await?;
-            if !ok {
-                continue;
-            }
-            // Remember the wire bytes so the matching record can be deleted
-            // from the writer once the prekey is used.
             self.prekeys.record_wire(entry.prekey.prekey_id, &wire)?;
-            published = published.saturating_add(1);
+        }
+
+        // Then make DNS say exactly what is held locally. Appending each new
+        // batch is what let the two diverge: DNS accumulated every batch ever
+        // published while the local store kept only the newest, so most of an
+        // advertised pool had no private half left. Rebuilding the RRset from
+        // the live set also repairs an identity that has already drifted.
+        let live = self.prekeys.list_live_ids()?;
+        let mut wires: Vec<String> = Vec::with_capacity(live.len());
+        for prekey_id in live {
+            if let Some(wire) = self.prekeys.get_wire(prekey_id)? {
+                wires.push(wire);
+            }
+        }
+        let published = u32::try_from(wires.len()).unwrap_or(u32::MAX);
+        if !self.writer.replace_txt_rrset(&name, &wires, ttl_u32).await? {
+            return Err(ClientError::PublishFailed {
+                kind: "prekeys",
+                name,
+            });
         }
         Ok(published)
     }
@@ -136,6 +158,95 @@ mod tests {
             parsed.x25519_pk,
             client.crypto.public_key_bytes(),
             "published x25519_pk must match the local identity",
+        );
+    }
+
+    /// An identity owns its DNS name outright, so a republish must leave one
+    /// record. Appending stacked seven copies of one identity at a single
+    /// name in a day on a real deployment; a resolver then hands a sender
+    /// whichever it likes, which may advertise superseded keys.
+    ///
+    /// The two publishes here differ in their advertised versions, so they are
+    /// distinct records: byte-identical ones collapse into a single RR on
+    /// their own and would prove nothing.
+    #[tokio::test]
+    async fn republishing_an_identity_leaves_exactly_one_record() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let client = make_client("carol", store.clone()).await;
+        let name = identity_domain(&client.username, &client.domain);
+
+        client.publish_identity(false).await.unwrap();
+        client.publish_identity(true).await.unwrap();
+
+        let records = store.query_txt_record(&name).await.unwrap().unwrap();
+        assert_eq!(
+            records.len(),
+            1,
+            "republishing must replace the identity record, not stack a \
+             superseded copy beside it",
+        );
+        let parsed = IdentityRecord::parse_and_verify(&records[0])
+            .expect("identity record must verify")
+            .0;
+        assert_eq!(parsed.username, "carol");
+        assert!(
+            parsed.versions.contains(&2),
+            "the surviving record must be the newest one published",
+        );
+    }
+
+    /// The regression this file exists for. A prekey advertised in DNS whose
+    /// private half is not held locally cannot be opened by anybody: the
+    /// sender encrypts to it, and the message is dropped in silence, forever.
+    ///
+    /// Receiving a message retires the prekey it used, for forward secrecy, so
+    /// the private half leaves the live set almost at once. Refreshing used to
+    /// only append, so the retired prekey stayed advertised with nothing left
+    /// to open it. Measured on a real identity: 64 advertised, 50 held, 14 in
+    /// both, and every one of nine real messages picked an orphan.
+    #[tokio::test]
+    async fn a_used_prekey_stops_being_advertised() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let client = make_client("dave", store.clone()).await;
+        let name = prekey_rrset_name(&client.username, &client.domain);
+        let spk = client.crypto.signing_public_key_bytes();
+
+        client.refresh_prekeys(4, 3600).await.unwrap();
+
+        // Opening a message retires the prekey it arrived on.
+        let used = client.prekeys.list_live_ids().unwrap()[0];
+        assert!(client.prekeys.retire(used).unwrap(), "retire must find it");
+
+        client.refresh_prekeys(4, 3600).await.unwrap();
+
+        let advertised: Vec<u32> = store
+            .query_txt_record(&name)
+            .await
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                Prekey::parse_and_verify(r, &spk)
+                    .expect("advertised prekey must verify")
+                    .prekey_id
+            })
+            .collect();
+
+        assert!(
+            !advertised.contains(&used),
+            "prekey {used} was used and is no longer held, yet DNS still \
+             advertises it: every message a sender encrypts to it is lost",
+        );
+
+        // And the sets must match exactly in both directions: an orphan loses
+        // mail, and a held key left unadvertised is capacity thrown away.
+        let mut live = client.prekeys.list_live_ids().unwrap();
+        let mut seen = advertised.clone();
+        live.sort_unstable();
+        seen.sort_unstable();
+        assert_eq!(
+            seen, live,
+            "DNS must advertise exactly the prekeys held locally",
         );
     }
 
