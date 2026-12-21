@@ -156,7 +156,7 @@ impl DnsUpdateWriter {
                 reason: format!("name is not within zone {}", self.zone),
             });
         }
-        let txt = TXT::new(vec![value.to_string()]);
+        let txt = TXT::new(txt_strings(value));
         // 0.26's Record::from_rdata already defaults dns_class to IN.
         let record = Record::from_rdata(owner, ttl, RData::TXT(txt));
         let rrset: RecordSet = record.into();
@@ -192,7 +192,7 @@ impl DnsUpdateWriter {
             }
             Some(v) => {
                 // Delete a specific TXT RR.
-                let txt = TXT::new(vec![v.to_string()]);
+                let txt = TXT::new(txt_strings(v));
                 let record = Record::from_rdata(owner, 0, RData::TXT(txt));
                 let rrset: RecordSet = record.into();
                 hickory_proto::op::update_message::delete_by_rdata(rrset, self.zone.clone(), true)
@@ -455,6 +455,28 @@ impl DnsRecordWriter for DnsUpdateWriter {
 }
 
 /// Parse a TXT owner name, normalizing the trailing dot.
+/// Most bytes one TXT character-string can carry (RFC 1035: one length byte).
+const TXT_STRING_MAX: usize = 255;
+
+/// Split a TXT value into character-strings of at most 255 bytes, as the
+/// Python publisher does. A reader joins them back. Splits fall on character
+/// boundaries, so a reader that decodes each piece on its own never sees half
+/// a character.
+fn txt_strings(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut piece = String::new();
+    for ch in value.chars() {
+        if piece.len() + ch.len_utf8() > TXT_STRING_MAX {
+            out.push(std::mem::take(&mut piece));
+        }
+        piece.push(ch);
+    }
+    if !piece.is_empty() || out.is_empty() {
+        out.push(piece);
+    }
+    out
+}
+
 fn parse_owner(name: &str) -> Result<Name, NetError> {
     let trimmed = name.trim().trim_end_matches('.');
     if trimmed.is_empty() {
@@ -657,6 +679,54 @@ mod tests {
             assert_eq!(&txt.txt_data[0][..], b"v=dmp1;t=identity;data");
         } else {
             panic!("expected RData::TXT");
+        }
+    }
+
+    #[test]
+    fn txt_strings_split_at_255_bytes_and_join_back() {
+        assert_eq!(txt_strings(""), vec![String::new()]);
+        assert_eq!(txt_strings("abc"), vec!["abc".to_string()]);
+        let exact = "a".repeat(255);
+        assert_eq!(txt_strings(&exact), vec![exact.clone()]);
+        let long = "b".repeat(600);
+        let parts = txt_strings(&long);
+        assert_eq!(parts.iter().map(String::len).collect::<Vec<_>>(), vec![255, 255, 90]);
+        assert_eq!(parts.concat(), long);
+        // A 4-byte character that would straddle the limit moves whole.
+        let tricky = format!("{}\u{1F600}x", "c".repeat(253));
+        let parts = txt_strings(&tricky);
+        assert_eq!(parts, vec!["c".repeat(253), "\u{1F600}x".to_string()]);
+    }
+
+    #[test]
+    fn long_values_publish_and_delete_as_several_strings() {
+        let writer = DnsUpdateWriter::new(DnsUpdateWriterConfig::new(
+            "example.com.",
+            test_server(),
+            test_key(),
+        ))
+        .unwrap();
+        let value = format!("v=dmp1;t=wall;d={}", "A".repeat(244));
+        assert_eq!(value.len(), 260);
+        let add = writer
+            .build_publish_message("wall.alice.example.com", &value, 300)
+            .unwrap();
+        let del = writer
+            .build_delete_message("wall.alice.example.com", Some(&value))
+            .unwrap();
+        for msg in [add, del] {
+            let parsed = Message::from_vec(&msg.to_vec().expect("serialize")).expect("parse");
+            let rec = parsed
+                .authorities
+                .iter()
+                .find(|r| r.record_type() == RecordType::TXT)
+                .expect("TXT record present");
+            let RData::TXT(txt) = &rec.data else {
+                panic!("expected RData::TXT");
+            };
+            assert_eq!(txt.txt_data.len(), 2);
+            assert!(txt.txt_data.iter().all(|s| s.len() <= 255));
+            assert_eq!(txt.txt_data.concat(), value.as_bytes());
         }
     }
 
