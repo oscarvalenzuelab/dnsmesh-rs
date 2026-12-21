@@ -454,7 +454,6 @@ impl DnsRecordWriter for DnsUpdateWriter {
     }
 }
 
-/// Parse a TXT owner name, normalizing the trailing dot.
 /// Most bytes one TXT character-string can carry (RFC 1035: one length byte).
 const TXT_STRING_MAX: usize = 255;
 
@@ -477,6 +476,7 @@ fn txt_strings(value: &str) -> Vec<String> {
     out
 }
 
+/// Parse a TXT owner name, normalizing the trailing dot.
 fn parse_owner(name: &str) -> Result<Name, NetError> {
     let trimmed = name.trim().trim_end_matches('.');
     if trimmed.is_empty() {
@@ -717,7 +717,7 @@ mod tests {
         let del = writer
             .build_delete_message("wall.alice.example.com", Some(&value))
             .unwrap();
-        for msg in [add, del] {
+        let strings = |msg: Message| {
             let parsed = Message::from_vec(&msg.to_vec().expect("serialize")).expect("parse");
             let rec = parsed
                 .authorities
@@ -727,10 +727,14 @@ mod tests {
             let RData::TXT(txt) = &rec.data else {
                 panic!("expected RData::TXT");
             };
-            assert_eq!(txt.txt_data.len(), 2);
-            assert!(txt.txt_data.iter().all(|s| s.len() <= 255));
-            assert_eq!(txt.txt_data.concat(), value.as_bytes());
-        }
+            txt.txt_data.clone()
+        };
+        let added = strings(add);
+        assert_eq!(added.len(), 2);
+        assert!(added.iter().all(|s| s.len() <= 255));
+        assert_eq!(added.concat(), value.as_bytes());
+        // The delete must name exactly the RDATA the add created.
+        assert_eq!(strings(del), added);
     }
 
     #[test]
