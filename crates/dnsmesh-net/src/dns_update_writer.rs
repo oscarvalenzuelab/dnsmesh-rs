@@ -690,7 +690,10 @@ mod tests {
         assert_eq!(txt_strings(&exact), vec![exact.clone()]);
         let long = "b".repeat(600);
         let parts = txt_strings(&long);
-        assert_eq!(parts.iter().map(String::len).collect::<Vec<_>>(), vec![255, 255, 90]);
+        assert_eq!(
+            parts.iter().map(String::len).collect::<Vec<_>>(),
+            vec![255, 255, 90]
+        );
         assert_eq!(parts.concat(), long);
         // A 4-byte character that would straddle the limit moves whole.
         let tricky = format!("{}\u{1F600}x", "c".repeat(253));
