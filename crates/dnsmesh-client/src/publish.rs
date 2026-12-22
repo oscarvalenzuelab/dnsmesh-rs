@@ -99,7 +99,11 @@ impl DmpClient {
             }
         }
         let published = u32::try_from(wires.len()).unwrap_or(u32::MAX);
-        if !self.writer.replace_txt_rrset(&name, &wires, ttl_u32).await? {
+        if !self
+            .writer
+            .replace_txt_rrset(&name, &wires, ttl_u32)
+            .await?
+        {
             return Err(ClientError::PublishFailed {
                 kind: "prekeys",
                 name,
