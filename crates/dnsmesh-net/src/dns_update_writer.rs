@@ -494,7 +494,36 @@ impl DnsRecordWriter for DnsUpdateWriter {
                 return Ok(false);
             }
         };
-        self.send(message, "replace", name).await
+        // A node that predates RRset-delete support refuses the whole packet,
+        // adds included. Measured against a live node on 2026-12-22: the
+        // identity name accepted the same delete-then-add and the prekey name
+        // answered REFUSED, so support is not uniform even within one server.
+        //
+        // Falling back to the additive publish keeps the name no worse than it
+        // is today — the stale values stay, which is the defect this method
+        // exists to fix, but the new values still land and the caller still
+        // publishes. Failing instead would take working publishing away from
+        // every user on an older node, which is a worse outcome than the bug.
+        match self.send(message, "replace", name).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(NetError::UpdateRejected { rcode, .. }) => {
+                tracing::warn!(
+                    name,
+                    %rcode,
+                    "this node refused an RRset replace; falling back to an \
+                     additive publish, so superseded values at this name will \
+                     remain until they expire",
+                );
+            }
+            Err(e) => return Err(e),
+        }
+        for value in values {
+            if !self.publish_txt_record(name, value, ttl_seconds).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {
