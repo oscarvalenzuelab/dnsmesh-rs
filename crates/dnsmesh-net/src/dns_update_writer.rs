@@ -504,19 +504,37 @@ impl DnsRecordWriter for DnsUpdateWriter {
         // exists to fix, but the new values still land and the caller still
         // publishes. Failing instead would take working publishing away from
         // every user on an older node, which is a worse outcome than the bug.
-        match self.send(message, "replace", name).await {
+        let refusal = match self.send(message, "replace", name).await {
             Ok(true) => return Ok(true),
-            Ok(false) => {}
-            Err(NetError::UpdateRejected { rcode, .. }) => {
-                tracing::warn!(
-                    name,
-                    %rcode,
-                    "this node refused an RRset replace; falling back to an \
-                     additive publish, so superseded values at this name will \
-                     remain until they expire",
-                );
-            }
+            Ok(false) => None,
+            Err(e @ NetError::UpdateRejected { .. }) => Some(e),
             Err(e) => return Err(e),
+        };
+        // Clearing a name has no additive form. Adding nothing and reporting
+        // success would tell the caller the RRset is empty when every record
+        // is still there, which is the one outcome worse than failing.
+        if values.is_empty() {
+            return match refusal {
+                Some(e) => Err(e),
+                None => Ok(false),
+            };
+        }
+        if let Some(NetError::UpdateRejected { rcode, .. }) = &refusal {
+            // Only a server saying it will not or cannot do this is worth
+            // retrying additively. Anything else -- a bad key, a name out of
+            // scope, clock skew -- would fail the adds for the same reason,
+            // and quietly retrying would bury the cause the RCODE carries.
+            // An unrecognised RCODE propagates, which is the safe direction.
+            if rcode != "Query Refused" && rcode != "Not Implemented" {
+                return Err(refusal.expect("matched Some above"));
+            }
+            tracing::warn!(
+                name,
+                %rcode,
+                "this node refused an RRset replace; falling back to an \
+                 additive publish, so superseded values at this name will \
+                 remain until they expire",
+            );
         }
         for value in values {
             if !self.publish_txt_record(name, value, ttl_seconds).await? {
