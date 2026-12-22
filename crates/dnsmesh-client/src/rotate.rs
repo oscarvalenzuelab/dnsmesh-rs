@@ -158,38 +158,10 @@ impl DmpClient {
         let rotation_wire = rotation
             .sign(&self.crypto, new_crypto)
             .map_err(|e| ClientError::InvalidConfig(format!("RotationRecord sign: {e}")))?;
-        // 1. New-key IdentityRecord, BEFORE anything irreversible.
-        //
-        // Replace, never append: the identity name is owned outright by one
-        // identity, and appending leaves the pre-rotation record beside the
-        // new one, so a resolver can hand a sender the keys this rotation
-        // exists to retire.
-        //
-        // It goes first because not every writer can replace. One that
-        // cannot answers false, and if the rotation and the revocation had
-        // already gone out by then the old key would be announced as dead
-        // while still being the only one advertised -- worst of all for a
-        // compromise, which is when it matters most. Nothing has been
-        // published at this point, so a refusal here is an error and the
-        // identity is left exactly as it was.
-        let versions: &[u8] = if advertise_v2 { &[1, 2] } else { &[1] };
-        let new_identity = make_record(new_crypto, &self.username, Some(now), versions)?;
-        let new_id_wire = new_identity.sign(new_crypto)?;
-        let identity_name = identity_domain(&self.username, &self.domain);
-        if !self
-            .writer
-            .replace_txt_rrset(
-                &identity_name,
-                std::slice::from_ref(&new_id_wire),
-                ttl_seconds,
-            )
-            .await?
-        {
-            return Err(ClientError::PublishFailed {
-                kind: "identity",
-                name: identity_name,
-            });
-        }
+        // 1. New-key IdentityRecord, BEFORE anything irreversible. See
+        //    `publish_rotated_identity` for why it is first.
+        self.publish_rotated_identity(new_crypto, reason, advertise_v2, now, ttl_seconds)
+            .await?;
 
         // 2. RotationRecord.
         let rotate_name = rotation_rrset_name_user_identity(&self.username, &self.domain);
@@ -198,6 +170,20 @@ impl DmpClient {
             .publish_txt_record(&rotate_name, &rotation_wire, ttl_seconds)
             .await?;
         if !ok {
+            // The identity replace above already landed, so this is not a
+            // clean no-op and a re-run is not starting from where the
+            // operator left off. Name both halves.
+            tracing::error!(
+                name = rotate_name.as_str(),
+                "rotate: the new key is ALREADY PUBLISHED and live, but the rotation chain \
+                 was refused, so receivers pinned to the old key cannot follow it and will \
+                 quarantine the new one. Re-run the rotation{}",
+                if reason.revocation_code().is_some() {
+                    "; the old key is also NOT REVOKED yet"
+                } else {
+                    ""
+                }
+            );
             return Err(ClientError::PublishFailed {
                 kind: "rotation",
                 name: rotate_name,
@@ -240,6 +226,67 @@ impl DmpClient {
         }
 
         Ok(outcome)
+    }
+
+    /// Publish the new key's `IdentityRecord`, replacing what is there.
+    ///
+    /// Replace, never append: the identity name is owned outright by one
+    /// identity, and appending leaves the pre-rotation record beside the new
+    /// one, so a resolver can hand a sender the keys this rotation exists to
+    /// retire.
+    ///
+    /// [`Self::rotate_identity`] calls this before the rotation record and
+    /// the revocation, because not every writer can replace. One that cannot
+    /// answers false, and if the other two had already gone out by then the
+    /// old key would be announced as dead while still being the only one
+    /// advertised -- worst of all for a compromise, which is when it matters
+    /// most. Nothing is published when this fails, so the identity is left
+    /// exactly as it was.
+    async fn publish_rotated_identity(
+        &self,
+        new_crypto: &DmpCrypto,
+        reason: RotateReason,
+        advertise_v2: bool,
+        now: u64,
+        ttl_seconds: u32,
+    ) -> Result<(), ClientError> {
+        let versions: &[u8] = if advertise_v2 { &[1, 2] } else { &[1] };
+        let new_identity = make_record(new_crypto, &self.username, Some(now), versions)?;
+        let new_id_wire = new_identity.sign(new_crypto)?;
+        let identity_name = identity_domain(&self.username, &self.domain);
+        if self
+            .writer
+            .replace_txt_rrset(
+                &identity_name,
+                std::slice::from_ref(&new_id_wire),
+                ttl_seconds,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+        // Say the part an operator cannot infer: for a compromise or a lost
+        // key the old key is still live AND still unrevoked, because the
+        // revocation is published after this and never runs.
+        if reason.revocation_code().is_some() {
+            tracing::error!(
+                name = identity_name.as_str(),
+                "rotate: the writer cannot replace this identity RRset, so nothing was \
+                 published and the OLD KEY IS NOT REVOKED. Fix the publish destination \
+                 and re-run, or revoke on its own now with `dnsmesh identity revoke`"
+            );
+        } else {
+            tracing::error!(
+                name = identity_name.as_str(),
+                "rotate: the writer cannot replace this identity RRset, so nothing was \
+                 published and the identity is unchanged. Fix the publish destination \
+                 and re-run"
+            );
+        }
+        Err(ClientError::PublishFailed {
+            kind: "identity",
+            name: identity_name,
+        })
     }
 
     /// Publish a standalone `RevocationRecord` for THIS client's
