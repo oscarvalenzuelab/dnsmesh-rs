@@ -499,11 +499,6 @@ impl DnsRecordWriter for DnsUpdateWriter {
         // identity name accepted the same delete-then-add and the prekey name
         // answered REFUSED, so support is not uniform even within one server.
         //
-        // Falling back to the additive publish keeps the name no worse than it
-        // is today — the stale values stay, which is the defect this method
-        // exists to fix, but the new values still land and the caller still
-        // publishes. Failing instead would take working publishing away from
-        // every user on an older node, which is a worse outcome than the bug.
         // No additive fallback. Appending when a replace is refused is
         // exactly the behaviour this method exists to remove: the
         // superseded values stay advertised, and for prekeys that means

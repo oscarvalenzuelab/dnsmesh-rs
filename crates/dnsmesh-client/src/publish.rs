@@ -58,8 +58,11 @@ impl DmpClient {
     ///
     /// `ttl_seconds` sets the signed expiry and the stored one, and is passed
     /// to the writer as the record's TTL, matching Python `refresh_prekeys`.  Returns the
-    /// number of records the writer actually accepted. Also deletes private
-    /// halves too old for any message to still need them.
+    /// number of prekeys the name now advertises, which is the whole live pool
+    /// and not just the batch this call generated: the RRset is rebuilt from
+    /// the live set, so a refresh of 10 against a pool of 10 still live
+    /// answers 20. Also deletes private halves too old for any message to
+    /// still need them.
     pub async fn refresh_prekeys(&self, count: u32, ttl_seconds: u64) -> Result<u32, ClientError> {
         let ttl = if ttl_seconds == 0 {
             DEFAULT_PREKEY_TTL_SECONDS

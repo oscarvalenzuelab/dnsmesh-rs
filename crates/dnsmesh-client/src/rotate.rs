@@ -213,9 +213,17 @@ impl DmpClient {
         let new_identity = make_record(new_crypto, &self.username, Some(now), versions)?;
         let new_id_wire = new_identity.sign(new_crypto)?;
         let identity_name = identity_domain(&self.username, &self.domain);
+        // Replace, never append. The identity name is owned outright by one
+        // identity, and a rotation that appends leaves the pre-rotation
+        // record beside the new one, so a resolver can hand a sender the
+        // superseded keys -- which is the whole thing a rotation is for.
         let id_ok = self
             .writer
-            .publish_txt_record(&identity_name, &new_id_wire, ttl_seconds)
+            .replace_txt_rrset(
+                &identity_name,
+                std::slice::from_ref(&new_id_wire),
+                ttl_seconds,
+            )
             .await
             .unwrap_or(false);
         outcome.new_identity_published = id_ok;
@@ -345,6 +353,11 @@ mod tests {
         let store = Arc::new(InMemoryDnsStore::new());
         let alice = make_client("alice-rot-pub", store.clone()).await;
 
+        // Publish the old identity first, so the name already holds a
+        // record when the rotation runs. Without this the test cannot
+        // tell a replace from an append: there is nothing to append to.
+        alice.publish_identity(false).await.unwrap();
+
         // New crypto from a different passphrase + same salt.
         let new_crypto =
             DmpCrypto::from_passphrase("new-alice-rot-pub", Some(&salt("alice-rot-pub"))).unwrap();
@@ -378,20 +391,29 @@ mod tests {
         assert_eq!(parsed.old_spk, alice.crypto.signing_public_key_bytes());
         assert_eq!(parsed.new_spk, new_crypto.signing_public_key_bytes());
 
-        // The new IdentityRecord lives at id-<hash>.<domain>, alongside
-        // any pre-existing identity record for the OLD key. The
-        // InMemoryDnsStore semantics keep both in the same RRset (DNS
-        // multi-value behavior); receivers parse each and pick the
-        // signature-valid one.
+        // The identity name holds the new record and nothing else. It is
+        // owned outright by one identity, so the pre-rotation record has
+        // to go: left beside the new one a resolver can hand a sender the
+        // superseded keys, which is the thing the rotation was for. This
+        // asserted only that the name was non-empty while the publish was
+        // additive, and both records sat there.
         let id_name = identity_domain(alice.username(), alice.domain());
         let id_recs = store
             .query_txt_record(&id_name)
             .await
             .unwrap()
             .unwrap_or_default();
-        assert!(
-            !id_recs.is_empty(),
-            "fresh IdentityRecord must publish at id-<hash>.<domain>",
+        assert_eq!(
+            id_recs.len(),
+            1,
+            "the identity name must hold exactly the new record: {id_recs:?}",
+        );
+        let (record, _sig) = dnsmesh_core::identity::IdentityRecord::parse_and_verify(&id_recs[0])
+            .expect("the surviving record must verify");
+        assert_eq!(
+            record.ed25519_spk,
+            new_crypto.signing_public_key_bytes(),
+            "and it must be the record for the key rotated TO",
         );
     }
 

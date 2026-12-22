@@ -164,6 +164,26 @@ impl DnsRecordWriter for NodeTokenPublisher {
     }
 
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {
+        // Refuse to clear a whole name. The only replace this writer could
+        // build on top of it is the trait default, which deletes first and
+        // then adds each value as a separate request. Between the two the
+        // name holds nothing, and a sender that finds no prekey falls back
+        // to the recipient's long-term key without saying so
+        // (crates/dnsmesh-client/src/send.rs:204). Worse, a POST that fails
+        // part-way leaves the name empty for good, so a failed republish
+        // unpublishes the identity. Appending instead is the bug #51 is
+        // about. There is no safe third option here: this API can publish
+        // one value and delete, and cannot list what is at a name, so the
+        // superseded values cannot be identified and removed after the new
+        // ones are in. #61 adds the endpoint that does it in one request.
+        if value.is_none() {
+            tracing::warn!(
+                name,
+                "node-token publisher cannot replace an RRset: clearing a name is \
+                 refused because the replace built on it would empty the name first"
+            );
+            return Ok(false);
+        }
         let url = format!("{}/v1/records/{name}", self.base);
         // Python: optional {"value": "..."} body. Some node backends
         // (RRset multi-value) need it for exact-match delete; others
@@ -282,8 +302,10 @@ mod tests {
             .await;
 
         let pub_ = NodeTokenPublisher::new(&cfg_for(&server)).unwrap();
+        // By value: what every production caller passes. Clearing a whole
+        // name is refused, see the test below.
         assert!(pub_
-            .delete_txt_record("id-x.dmp.example", None)
+            .delete_txt_record("id-x.dmp.example", Some("v=dmp1;gone"))
             .await
             .unwrap());
     }
@@ -299,9 +321,55 @@ mod tests {
 
         let pub_ = NodeTokenPublisher::new(&cfg_for(&server)).unwrap();
         assert!(pub_
-            .delete_txt_record("id-absent.dmp.example", None)
+            .delete_txt_record("id-absent.dmp.example", Some("v=dmp1;never-there"))
             .await
             .unwrap());
+    }
+
+    /// Clearing a whole name is refused, and nothing is sent.
+    ///
+    /// The trait default would build a replace on this call by deleting
+    /// first and adding after, leaving the name empty in between. A sender
+    /// that finds no prekey there falls back to the recipient's long-term
+    /// key and reports nothing, and a POST that fails part-way leaves the
+    /// name empty for good. This API cannot list a name, so the superseded
+    /// values cannot be pruned after the new ones are in. Refusing is the
+    /// only answer that does not quietly make things worse. See #61.
+    #[tokio::test]
+    async fn clearing_a_whole_name_is_refused_and_sends_nothing() {
+        let server = MockServer::start().await;
+        let pub_ = NodeTokenPublisher::new(&cfg_for(&server)).unwrap();
+
+        assert!(
+            !pub_
+                .delete_txt_record("id-x.dmp.example", None)
+                .await
+                .unwrap(),
+            "clearing a name must answer false, not report a clear it cannot do",
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "and it must not reach the node at all",
+        );
+    }
+
+    /// So a replace refuses too, rather than emptying the name.
+    #[tokio::test]
+    async fn a_replace_refuses_rather_than_emptying_the_name() {
+        let server = MockServer::start().await;
+        let pub_ = NodeTokenPublisher::new(&cfg_for(&server)).unwrap();
+
+        assert!(
+            !pub_
+                .replace_txt_rrset("prekeys.id-x.dmp.example", &["a".to_string()], 300)
+                .await
+                .unwrap(),
+            "the trait default must report that the replace did not happen",
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "nothing was deleted and nothing was published",
+        );
     }
 
     #[tokio::test]
