@@ -176,6 +176,148 @@ pub struct Received {
     pub unchecked: usize,
     /// The first reason a message could not be checked.
     pub error: Option<ClientError>,
+    /// Why manifests that were found were not delivered.
+    pub dropped: Dropped,
+}
+
+/// Why manifests found in the mailbox did not become messages.
+///
+/// Most of these are ordinary and constant: a replay-cache hit on every
+/// poll is the normal state of a mailbox whose mail has been read. They
+/// are counted because the failure they hide is indistinguishable from an
+/// empty mailbox without them.
+///
+/// Measured 2026-12-21: nine messages sat in a mailbox, every one with
+/// its chunks present, its manifest verifying and its recipient matching,
+/// and the client reported "no new messages". Each was dropped at
+/// [`Self::unopenable`], and finding that took a packet capture and a
+/// patched build, because not one of these paths said anything at all.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Dropped {
+    /// Did not parse, or its signature did not verify.
+    pub unverified: usize,
+    /// Signed and well-formed, but addressed to somebody else.
+    pub not_for_us: usize,
+    /// Past the expiry its sender set.
+    pub expired: usize,
+    /// From a sender on the denylist, and not reachable through a group.
+    pub blocked: usize,
+    /// Signed by a key its own subject has since revoked.
+    pub revoked: usize,
+    /// Already delivered: the replay cache or this same sweep has it.
+    pub already_seen: usize,
+    /// Chunks could not be fetched, or the message could not be decrypted.
+    /// The usual cause is a prekey whose private half is no longer held,
+    /// which no retry will ever fix.
+    pub unopenable: usize,
+    /// Opened, but not filed: it is to be looked at again next time.
+    pub unsettled: usize,
+}
+
+impl Dropped {
+    /// Every manifest passed over on this check.
+    pub fn total(&self) -> usize {
+        self.unverified
+            + self.not_for_us
+            + self.expired
+            + self.blocked
+            + self.revoked
+            + self.already_seen
+            + self.unopenable
+            + self.unsettled
+    }
+
+    /// Whether anything was passed over at all.
+    pub fn any(&self) -> bool {
+        self.total() > 0
+    }
+
+    // Each reason counts itself, says so, and returns the caller's `Ok(())`,
+    // so a drop site in the receive loop stays one line. Keeping the count
+    // and the log line in the same place is the point: they were added
+    // together because a count nobody can read is the silence this type
+    // exists to end.
+
+    fn note_unverified(&mut self, zone: &str) {
+        self.unverified += 1;
+        tracing::debug!(zone, "dropped: manifest did not verify");
+    }
+
+    fn note_not_for_us(&mut self, zone: &str, recipient: &[u8; 32]) {
+        self.not_for_us += 1;
+        let recipient = hex::encode(recipient);
+        tracing::debug!(
+            zone,
+            recipient,
+            "dropped: manifest names a different recipient"
+        );
+    }
+
+    fn note_expired(&mut self, zone: &str) {
+        self.expired += 1;
+        tracing::debug!(zone, "dropped: past its expiry");
+    }
+
+    fn note_blocked(&mut self, zone: &str, sender: &[u8; 32]) {
+        self.blocked += 1;
+        let sender = hex::encode(sender);
+        tracing::debug!(zone, sender, "dropped: sender is on the denylist");
+    }
+
+    fn note_revoked(&mut self, zone: &str, sender: &[u8; 32]) {
+        self.revoked += 1;
+        let sender = hex::encode(sender);
+        tracing::debug!(
+            zone,
+            sender,
+            "dropped: signing key was revoked by its own subject"
+        );
+    }
+
+    fn note_already_seen(&mut self, zone: &str, msg: &[u8; 16]) {
+        self.already_seen += 1;
+        // trace, not debug: on a mailbox whose mail has been read this
+        // fires for every message on every poll.
+        let msg = hex::encode(msg);
+        tracing::trace!(zone, msg, "dropped: already delivered");
+    }
+
+    fn note_unopenable(&mut self, zone: &str, m: &SlotManifest) {
+        self.unopenable += 1;
+        // info, and with the prekey id, because this is the only reason
+        // here that no retry will ever clear: a prekey advertised after
+        // its private half was dropped can never be opened.
+        tracing::info!(
+            zone,
+            msg = %hex::encode(m.msg_id),
+            sender = %hex::encode(m.sender_spk),
+            prekey = m.prekey_id,
+            "dropped: chunks could not be fetched, or the message could not be decrypted",
+        );
+    }
+
+    fn note_unsettled(&mut self, zone: &str, quarantine: bool) {
+        self.unsettled += 1;
+        tracing::debug!(
+            zone,
+            quarantine,
+            "dropped: not filed, will be looked at again"
+        );
+    }
+}
+
+/// What every record in one sweep is judged against.
+///
+/// Built once per [`DmpClient::receive_messages_reporting`] call: the
+/// pinned set, the groups and the clock must not move between two
+/// records of the same sweep.
+struct Sweep<'a> {
+    listed: &'a [Contact],
+    pinned: &'a HashSet<[u8; 32]>,
+    groups: &'a [StoredGroup],
+    group_peers: &'a HashSet<[u8; 32]>,
+    tofu_mode: bool,
+    now: u64,
 }
 
 impl DmpClient {
@@ -183,7 +325,10 @@ impl DmpClient {
     /// this client out of its 10 mailbox slots.
     ///
     /// Returns the list of newly-delivered messages. Replay-cache hits,
-    /// signature failures and expired manifests are silently skipped. If
+    /// signature failures and expired manifests are skipped, and counted
+    /// in [`Received::dropped`] rather than silently: an empty inbox and
+    /// a mailbox full of messages nobody can open are otherwise the same
+    /// answer. If
     /// no contacts are pinned and we are in no group, every signature-valid
     /// manifest is accepted (TOFU mode). Otherwise private messages from
     /// un-pinned senders go to the intro queue.
@@ -209,6 +354,142 @@ impl DmpClient {
     /// [`Self::receive_messages`], also saying which messages could not be
     /// checked, so the caller can show it. The messages returned are marked
     /// as seen whether or not there is an error.
+    /// Everything one manifest has to pass to become a message.
+    ///
+    /// Lifted out of the sweep so each is readable on its own: the sweep
+    /// walks mailboxes, this decides about a record. Returns the prekey
+    /// id to stop advertising when the record became a message, and
+    /// `None` when it was passed over for one of [`Dropped`]'s reasons.
+    async fn check_one_manifest(
+        &self,
+        record: &str,
+        zone: &str,
+        sweep: &Sweep<'_>,
+        opened: &mut Handoff,
+        dropped: &mut Dropped,
+    ) -> Result<Option<u32>, ClientError> {
+        let (listed, pinned, groups, group_peers, tofu_mode, now) = (
+            sweep.listed,
+            sweep.pinned,
+            sweep.groups,
+            sweep.group_peers,
+            sweep.tofu_mode,
+            sweep.now,
+        );
+        let Some((manifest, _sig)) = SlotManifest::parse_and_verify(record) else {
+            return Ok({
+                dropped.note_unverified(zone);
+                None
+            });
+        };
+        // Cross-check the manifest is actually for us. A signed
+        // manifest under our slot label that names a different
+        // recipient is malformed (or hostile); drop it.
+        if manifest.recipient_id != self.user_id {
+            return Ok({
+                dropped.note_not_for_us(zone, &manifest.recipient_id);
+                None
+            });
+        }
+        if manifest.is_expired(Some(now)) {
+            return Ok({
+                dropped.note_expired(zone);
+                None
+            });
+        }
+        let in_pinned_set = pinned.contains(&manifest.sender_spk);
+        // Rotation-chain check: when a manifest is signed
+        // by a key not directly pinned, ask the published
+        // rotation chain whether some pinned contact has
+        // rotated TO this key. If so, treat the manifest
+        // as if it were pinned (deliver to inbox, not
+        // quarantine). Off by default; opt-in via
+        // DmpClientConfig::rotation_chain_enabled.
+        let rotation_accepted = if !in_pinned_set && !tofu_mode && self.rotation_chain_enabled {
+            crate::rotation_chain::rotation_manifest_accepted(
+                &self.reader,
+                listed,
+                &manifest.sender_spk,
+            )
+            .await?
+        } else {
+            false
+        };
+        let quarantine = !tofu_mode && !in_pinned_set && !rotation_accepted;
+        // Drop hard if the sender is on the denylist. Skip
+        // the decrypt entirely so we don't burn the prekey
+        // for a sender we've already chosen to ignore.
+        // Group mail is the exception: see `group_peers`.
+        let blocked = !in_pinned_set
+            && !rotation_accepted
+            && self.intro_queue.is_blocked(&manifest.sender_spk)?;
+        if quarantine && blocked && !group_peers.contains(&manifest.sender_spk) {
+            return Ok({
+                dropped.note_blocked(zone, &manifest.sender_spk);
+                None
+            });
+        }
+        // Rotation-revocation cross-check: a manifest
+        // signed by a pinned key that the same subject has
+        // since revoked must drop. Without this a
+        // compromised-key holder keeps delivering to every
+        // pinned recipient until they re-pin out of band.
+        if in_pinned_set
+            && self.rotation_chain_enabled
+            && crate::rotation_chain::rotation_manifest_revoked(
+                &self.reader,
+                listed,
+                &manifest.sender_spk,
+            )
+            .await?
+        {
+            return Ok({
+                dropped.note_revoked(zone, &manifest.sender_spk);
+                None
+            });
+        }
+        // has_seen + record around the decrypt work means a
+        // transient DNS miss during chunk fetch doesn't
+        // permanently blacklist a valid manifest — the next
+        // receive_messages() retries it. (Python's M10 path uses
+        // a richer claim_for_decode/release/finalize sweep to
+        // dedupe across concurrent workers; M3 single-process
+        // semantics don't need that.) Replay-cache key is
+        // (sender_spk, msg_id) — independent of source zone,
+        // so a manifest seen via the own-zone walk is still
+        // dedup'd if a pinned-contact walk re-finds it. We
+        // dedup intro-queue traffic too: a quarantined
+        // message that the user later accepts shouldn't
+        // re-quarantine on the next poll.
+        if opened.holds(&manifest.sender_spk, &manifest.msg_id)
+            || self
+                .replay_cache
+                .has_seen(&manifest.sender_spk, &manifest.msg_id)?
+        {
+            return Ok({
+                dropped.note_already_seen(zone, &manifest.msg_id);
+                None
+            });
+        }
+        let Some(decoded) = self.fetch_and_decrypt(&manifest, zone).await else {
+            return Ok({
+                dropped.note_unopenable(zone, &manifest);
+                None
+            });
+        };
+        let standing = Standing {
+            quarantine,
+            blocked,
+        };
+        if !self.settle(&manifest, decoded, standing, groups, opened)? {
+            return Ok({
+                dropped.note_unsettled(zone, quarantine);
+                None
+            });
+        }
+        Ok(Some(manifest.prekey_id))
+    }
+
     pub async fn receive_messages_reporting(&self) -> Result<Received, ClientError> {
         self.prekeys.cleanup_expired()?;
         // Pinned-contact set drives the TOFU vs. strict-pin decision.
@@ -227,112 +508,37 @@ impl DmpClient {
         let mut opened = Handoff::default();
         let mut unpublished: HashSet<u32> = HashSet::new();
         let mut failures = Failures::default();
+        let mut dropped = Dropped::default();
         let now = unix_now();
+
+        let sweep = Sweep {
+            listed: &listed,
+            pinned: &pinned,
+            groups: &groups,
+            group_peers: &group_peers,
+            tofu_mode,
+            now,
+        };
 
         for (zone, slots) in zones.iter().zip(answers.chunks(SLOT_COUNT as usize)) {
             for records in slots.iter().flatten() {
                 for record in records {
                     // One message failing leaves it unseen and does not stop the rest.
-                    let checked: Result<(), ClientError> = async {
-                        let Some((manifest, _sig)) = SlotManifest::parse_and_verify(record) else {
-                            return Ok(());
-                        };
-                        // Cross-check the manifest is actually for us. A signed
-                        // manifest under our slot label that names a different
-                        // recipient is malformed (or hostile); drop it.
-                        if manifest.recipient_id != self.user_id {
-                            return Ok(());
+                    let checked = self
+                        .check_one_manifest(record, zone, &sweep, &mut opened, &mut dropped)
+                        .await;
+                    match checked {
+                        // Last, because it waits on the network, and an
+                        // introduction is already queued and marked seen.
+                        Ok(Some(prekey_id)) => {
+                            if unpublished.insert(prekey_id) {
+                                self.unpublish_prekey(prekey_id).await;
+                            }
+                            failures.note(Ok(()));
                         }
-                        if manifest.is_expired(Some(now)) {
-                            return Ok(());
-                        }
-                        let in_pinned_set = pinned.contains(&manifest.sender_spk);
-                        // Rotation-chain check: when a manifest is signed
-                        // by a key not directly pinned, ask the published
-                        // rotation chain whether some pinned contact has
-                        // rotated TO this key. If so, treat the manifest
-                        // as if it were pinned (deliver to inbox, not
-                        // quarantine). Off by default; opt-in via
-                        // DmpClientConfig::rotation_chain_enabled.
-                        let rotation_accepted =
-                            if !in_pinned_set && !tofu_mode && self.rotation_chain_enabled {
-                                crate::rotation_chain::rotation_manifest_accepted(
-                                    &self.reader,
-                                    &listed,
-                                    &manifest.sender_spk,
-                                )
-                                .await?
-                            } else {
-                                false
-                            };
-                        let quarantine = !tofu_mode && !in_pinned_set && !rotation_accepted;
-                        // Drop hard if the sender is on the denylist. Skip
-                        // the decrypt entirely so we don't burn the prekey
-                        // for a sender we've already chosen to ignore.
-                        // Group mail is the exception: see `group_peers`.
-                        let blocked = !in_pinned_set
-                            && !rotation_accepted
-                            && self.intro_queue.is_blocked(&manifest.sender_spk)?;
-                        if quarantine && blocked && !group_peers.contains(&manifest.sender_spk) {
-                            return Ok(());
-                        }
-                        // Rotation-revocation cross-check: a manifest
-                        // signed by a pinned key that the same subject has
-                        // since revoked must drop. Without this a
-                        // compromised-key holder keeps delivering to every
-                        // pinned recipient until they re-pin out of band.
-                        if in_pinned_set
-                            && self.rotation_chain_enabled
-                            && crate::rotation_chain::rotation_manifest_revoked(
-                                &self.reader,
-                                &listed,
-                                &manifest.sender_spk,
-                            )
-                            .await?
-                        {
-                            return Ok(());
-                        }
-                        // has_seen + record around the decrypt work means a
-                        // transient DNS miss during chunk fetch doesn't
-                        // permanently blacklist a valid manifest — the next
-                        // receive_messages() retries it. (Python's M10 path uses
-                        // a richer claim_for_decode/release/finalize sweep to
-                        // dedupe across concurrent workers; M3 single-process
-                        // semantics don't need that.) Replay-cache key is
-                        // (sender_spk, msg_id) — independent of source zone,
-                        // so a manifest seen via the own-zone walk is still
-                        // dedup'd if a pinned-contact walk re-finds it. We
-                        // dedup intro-queue traffic too: a quarantined
-                        // message that the user later accepts shouldn't
-                        // re-quarantine on the next poll.
-                        if opened.holds(&manifest.sender_spk, &manifest.msg_id)
-                            || self
-                                .replay_cache
-                                .has_seen(&manifest.sender_spk, &manifest.msg_id)?
-                        {
-                            return Ok(());
-                        }
-                        let Some(decoded) = self.fetch_and_decrypt(&manifest, zone).await else {
-                            return Ok(());
-                        };
-                        let standing = Standing {
-                            quarantine,
-                            blocked,
-                        };
-                        if !self.settle(&manifest, decoded, standing, &groups, &mut opened)? {
-                            return Ok(());
-                        }
-                        // Last, because it waits on the network. An introduction
-                        // is already queued and marked as seen. A private
-                        // message is not marked yet, so if the caller drops this
-                        // future here the next check opens it again.
-                        if unpublished.insert(manifest.prekey_id) {
-                            self.unpublish_prekey(manifest.prekey_id).await;
-                        }
-                        Ok(())
+                        Ok(None) => failures.note(Ok(())),
+                        Err(e) => failures.note(Err(e)),
                     }
-                    .await;
-                    failures.note(checked);
                 }
             }
         }
@@ -345,7 +551,29 @@ impl DmpClient {
             // They stay stored. What is in `results` does not.
             Err(e) => tracing::warn!(error = %e, "group messages could not be read"),
         }
-        Ok(failures.with(results))
+
+        // One line per check when anything was passed over, so the
+        // ordinary case (a mailbox whose mail has been read) stays one
+        // line and the pathological one is visible without a rebuild.
+        // `unopenable` is the number that matters: it is the only reason
+        // here that no retry will ever clear.
+        if dropped.any() {
+            tracing::info!(
+                unverified = dropped.unverified,
+                not_for_us = dropped.not_for_us,
+                expired = dropped.expired,
+                blocked = dropped.blocked,
+                revoked = dropped.revoked,
+                already_seen = dropped.already_seen,
+                unopenable = dropped.unopenable,
+                unsettled = dropped.unsettled,
+                "{} manifest(s) found and not delivered",
+                dropped.total(),
+            );
+        }
+        let mut received = failures.with(results);
+        received.dropped = dropped;
+        Ok(received)
     }
 
     /// Look at our mailbox on every server that may hold mail for us. The
