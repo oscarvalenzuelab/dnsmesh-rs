@@ -450,22 +450,42 @@ impl DnsRecordWriter for CloudflarePublisher {
             );
             return Ok(false);
         };
-        let keep: std::collections::HashSet<&str> = values.iter().map(String::as_str).collect();
-        for record in self.find_records(name).await? {
-            if !record.owned_by(tag) {
-                continue;
-            }
-            if keep.iter().any(|v| record.holds(v)) {
-                // Still wanted: publish_txt_record below gives it a new
-                // end rather than a second copy.
-                continue;
-            }
-            self.delete_record(name, &record.id).await?;
-        }
+        // Add before removing. A failure part-way then leaves the old
+        // values advertised, which is recoverable; removing first and
+        // failing to add would leave the name empty, and an identity
+        // with no prekeys published cannot be written to at all.
         for value in values {
             if !self.publish_txt_record(name, value, ttl_seconds).await? {
                 return Ok(false);
             }
+        }
+
+        // Re-read rather than reuse the list from before the adds: the
+        // ids are what the deletes name, and the adds have just changed
+        // what is there.
+        let keep: std::collections::HashSet<&str> = values.iter().map(String::as_str).collect();
+        let mut foreign = 0usize;
+        for record in self.find_records(name).await? {
+            if keep.iter().any(|v| record.holds(v)) {
+                continue;
+            }
+            if record.owned_by(tag) {
+                self.delete_record(name, &record.id).await?;
+                continue;
+            }
+            // Not ours to delete: a record written before owner tagging,
+            // or by somebody else. It stays, so the name does not hold
+            // exactly `values` and this is not a replace.
+            foreign += 1;
+        }
+        if foreign > 0 {
+            tracing::warn!(
+                name,
+                foreign,
+                "replace left records this publisher does not own, so superseded \
+                 values are still advertised at this name"
+            );
+            return Ok(false);
         }
         Ok(true)
     }
@@ -1422,10 +1442,15 @@ mod replace_tests {
         cfg.owner = Some("me".to_string());
         let pub_ = CloudflarePublisher::new(cfg).unwrap();
 
-        assert!(pub_
-            .replace_txt_rrset("prekeys.id-abc.example.com", &["wanted".to_string()], 300,)
-            .await
-            .unwrap());
+        // Somebody else's record is still at the name, so it does not
+        // hold exactly `values` and this is not a replace.
+        assert!(
+            !pub_
+                .replace_txt_rrset("prekeys.id-abc.example.com", &["wanted".to_string()], 300,)
+                .await
+                .unwrap(),
+            "a leftover record it cannot remove means the replace did not happen",
+        );
 
         let deleted: Vec<String> = server
             .received_requests()
@@ -1440,6 +1465,58 @@ mod replace_tests {
             vec!["drop-me".to_string()],
             "only this owner's superseded record goes: {deleted:?}",
         );
+    }
+
+    /// With only this owner's records at the name, the replace is real,
+    /// and the adds happen before any removal.
+    #[tokio::test]
+    async fn replace_succeeds_when_every_record_is_ours() {
+        let server = MockServer::start().await;
+        let zone_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let base = format!("/client/v4/zones/{zone_id}/dns_records");
+
+        Mock::given(method("GET"))
+            .and(path(&base))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "errors": [],
+                "result": [
+                    owned("keep-me", "wanted", "me"),
+                    owned("drop-me", "superseded", "me"),
+                ],
+            })))
+            .mount(&server)
+            .await;
+        for m in ["DELETE", "POST", "PUT"] {
+            Mock::given(method(m))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "success": true, "errors": [], "result": { "id": "x" },
+                })))
+                .mount(&server)
+                .await;
+        }
+
+        let mut cfg = config_for(&server, zone_id);
+        cfg.owner = Some("me".to_string());
+        let pub_ = CloudflarePublisher::new(cfg).unwrap();
+
+        assert!(pub_
+            .replace_txt_rrset("prekeys.id-abc.example.com", &["wanted".to_string()], 300)
+            .await
+            .unwrap());
+
+        let requests = server.received_requests().await.unwrap();
+        let first_delete = requests.iter().position(|r| r.method.as_str() == "DELETE");
+        let first_write = requests
+            .iter()
+            .position(|r| matches!(r.method.as_str(), "POST" | "PUT"));
+        if let (Some(d), Some(w)) = (first_delete, first_write) {
+            assert!(
+                w < d,
+                "values are added before anything is removed, so a failure \
+                 part-way leaves the old ones advertised rather than nothing",
+            );
+        }
     }
 
     /// With no owner tag there is nothing to prove ownership with.
