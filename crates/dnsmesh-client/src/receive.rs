@@ -176,6 +176,61 @@ pub struct Received {
     pub unchecked: usize,
     /// The first reason a message could not be checked.
     pub error: Option<ClientError>,
+    /// Why manifests that were found were not delivered.
+    pub dropped: Dropped,
+}
+
+/// Why manifests found in the mailbox did not become messages.
+///
+/// Most of these are ordinary and constant: a replay-cache hit on every
+/// poll is the normal state of a mailbox whose mail has been read. They
+/// are counted because the failure they hide is indistinguishable from an
+/// empty mailbox without them.
+///
+/// Measured 2026-12-21: nine messages sat in a mailbox, every one with
+/// its chunks present, its manifest verifying and its recipient matching,
+/// and the client reported "no new messages". Each was dropped at
+/// [`Self::unopenable`], and finding that took a packet capture and a
+/// patched build, because not one of these paths said anything at all.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Dropped {
+    /// Did not parse, or its signature did not verify.
+    pub unverified: usize,
+    /// Signed and well-formed, but addressed to somebody else.
+    pub not_for_us: usize,
+    /// Past the expiry its sender set.
+    pub expired: usize,
+    /// From a sender on the denylist, and not reachable through a group.
+    pub blocked: usize,
+    /// Signed by a key its own subject has since revoked.
+    pub revoked: usize,
+    /// Already delivered: the replay cache or this same sweep has it.
+    pub already_seen: usize,
+    /// Chunks could not be fetched, or the message could not be decrypted.
+    /// The usual cause is a prekey whose private half is no longer held,
+    /// which no retry will ever fix.
+    pub unopenable: usize,
+    /// Opened, but not filed: it is to be looked at again next time.
+    pub unsettled: usize,
+}
+
+impl Dropped {
+    /// Every manifest passed over on this check.
+    pub fn total(&self) -> usize {
+        self.unverified
+            + self.not_for_us
+            + self.expired
+            + self.blocked
+            + self.revoked
+            + self.already_seen
+            + self.unopenable
+            + self.unsettled
+    }
+
+    /// Whether anything was passed over at all.
+    pub fn any(&self) -> bool {
+        self.total() > 0
+    }
 }
 
 impl DmpClient {
@@ -183,7 +238,10 @@ impl DmpClient {
     /// this client out of its 10 mailbox slots.
     ///
     /// Returns the list of newly-delivered messages. Replay-cache hits,
-    /// signature failures and expired manifests are silently skipped. If
+    /// signature failures and expired manifests are skipped, and counted
+    /// in [`Received::dropped`] rather than silently: an empty inbox and
+    /// a mailbox full of messages nobody can open are otherwise the same
+    /// answer. If
     /// no contacts are pinned and we are in no group, every signature-valid
     /// manifest is accepted (TOFU mode). Otherwise private messages from
     /// un-pinned senders go to the intro queue.
@@ -227,6 +285,7 @@ impl DmpClient {
         let mut opened = Handoff::default();
         let mut unpublished: HashSet<u32> = HashSet::new();
         let mut failures = Failures::default();
+        let mut dropped = Dropped::default();
         let now = unix_now();
 
         for (zone, slots) in zones.iter().zip(answers.chunks(SLOT_COUNT as usize)) {
@@ -235,15 +294,25 @@ impl DmpClient {
                     // One message failing leaves it unseen and does not stop the rest.
                     let checked: Result<(), ClientError> = async {
                         let Some((manifest, _sig)) = SlotManifest::parse_and_verify(record) else {
+                            dropped.unverified += 1;
+                            tracing::debug!(zone = %zone, "dropped: manifest did not verify");
                             return Ok(());
                         };
                         // Cross-check the manifest is actually for us. A signed
                         // manifest under our slot label that names a different
                         // recipient is malformed (or hostile); drop it.
                         if manifest.recipient_id != self.user_id {
+                            dropped.not_for_us += 1;
+                            tracing::debug!(
+                                zone = %zone,
+                                recipient = %hex::encode(manifest.recipient_id),
+                                "dropped: manifest names a different recipient",
+                            );
                             return Ok(());
                         }
                         if manifest.is_expired(Some(now)) {
+                            dropped.expired += 1;
+                            tracing::debug!(zone = %zone, "dropped: past its expiry");
                             return Ok(());
                         }
                         let in_pinned_set = pinned.contains(&manifest.sender_spk);
@@ -274,6 +343,12 @@ impl DmpClient {
                             && !rotation_accepted
                             && self.intro_queue.is_blocked(&manifest.sender_spk)?;
                         if quarantine && blocked && !group_peers.contains(&manifest.sender_spk) {
+                            dropped.blocked += 1;
+                            tracing::debug!(
+                                zone = %zone,
+                                sender = %hex::encode(manifest.sender_spk),
+                                "dropped: sender is on the denylist",
+                            );
                             return Ok(());
                         }
                         // Rotation-revocation cross-check: a manifest
@@ -290,6 +365,12 @@ impl DmpClient {
                             )
                             .await?
                         {
+                            dropped.revoked += 1;
+                            tracing::debug!(
+                                zone = %zone,
+                                sender = %hex::encode(manifest.sender_spk),
+                                "dropped: signing key was revoked by its own subject",
+                            );
                             return Ok(());
                         }
                         // has_seen + record around the decrypt work means a
@@ -310,9 +391,28 @@ impl DmpClient {
                                 .replay_cache
                                 .has_seen(&manifest.sender_spk, &manifest.msg_id)?
                         {
+                            dropped.already_seen += 1;
+                            tracing::trace!(
+                                zone = %zone,
+                                msg = %hex::encode(manifest.msg_id),
+                                "dropped: already delivered",
+                            );
                             return Ok(());
                         }
                         let Some(decoded) = self.fetch_and_decrypt(&manifest, zone).await else {
+                            dropped.unopenable += 1;
+                            // The prekey id is here because it is the answer
+                            // more often than not: a prekey advertised after
+                            // its private half was dropped can never be
+                            // opened, and no retry will change that.
+                            tracing::info!(
+                                zone = %zone,
+                                msg = %hex::encode(manifest.msg_id),
+                                sender = %hex::encode(manifest.sender_spk),
+                                prekey = manifest.prekey_id,
+                                "dropped: chunks could not be fetched, or the message \
+                                 could not be decrypted",
+                            );
                             return Ok(());
                         };
                         let standing = Standing {
@@ -320,6 +420,12 @@ impl DmpClient {
                             blocked,
                         };
                         if !self.settle(&manifest, decoded, standing, &groups, &mut opened)? {
+                            dropped.unsettled += 1;
+                            tracing::debug!(
+                                zone = %zone,
+                                quarantine,
+                                "dropped: not filed, will be looked at again",
+                            );
                             return Ok(());
                         }
                         // Last, because it waits on the network. An introduction
@@ -345,7 +451,28 @@ impl DmpClient {
             // They stay stored. What is in `results` does not.
             Err(e) => tracing::warn!(error = %e, "group messages could not be read"),
         }
-        Ok(failures.with(results))
+        // One line per check when anything was passed over, so the
+        // ordinary case (a mailbox whose mail has been read) stays one
+        // line and the pathological one is visible without a rebuild.
+        // `unopenable` is the number that matters: it is the only reason
+        // here that no retry will ever clear.
+        if dropped.any() {
+            tracing::info!(
+                unverified = dropped.unverified,
+                not_for_us = dropped.not_for_us,
+                expired = dropped.expired,
+                blocked = dropped.blocked,
+                revoked = dropped.revoked,
+                already_seen = dropped.already_seen,
+                unopenable = dropped.unopenable,
+                unsettled = dropped.unsettled,
+                "{} manifest(s) found and not delivered",
+                dropped.total(),
+            );
+        }
+        let mut received = failures.with(results);
+        received.dropped = dropped;
+        Ok(received)
     }
 
     /// Look at our mailbox on every server that may hold mail for us. The

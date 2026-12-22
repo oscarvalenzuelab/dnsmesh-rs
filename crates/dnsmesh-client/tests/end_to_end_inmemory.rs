@@ -203,6 +203,95 @@ async fn alice_to_bob_round_trip_with_replay_dedup() {
     );
 }
 
+/// Every reason a found manifest is passed over is counted, so "no new
+/// messages" can be told apart from "nine messages nobody could open".
+#[tokio::test]
+async fn a_message_that_is_passed_over_says_why() {
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-why", store.clone()).await;
+    let bob = make_client("bob-why", store.clone()).await;
+
+    alice.publish_identity(false).await.unwrap();
+    bob.publish_identity(false).await.unwrap();
+    alice.refresh_prekeys(10, 3600).await.unwrap();
+    bob.refresh_prekeys(10, 3600).await.unwrap();
+
+    let bob_contact = alice.fetch_identity("bob-why@mesh.local").await.unwrap();
+    let alice_contact = bob.fetch_identity("alice-why@mesh.local").await.unwrap();
+    alice.add_contact(bob_contact.clone()).await.unwrap();
+    bob.add_contact(alice_contact).await.unwrap();
+
+    alice.send_message("bob-why", b"hello").await.unwrap();
+
+    let first = bob.receive_messages_reporting().await.unwrap();
+    assert_eq!(first.messages.len(), 1);
+    assert_eq!(
+        first.dropped.total(),
+        0,
+        "nothing was passed over on the delivering check: {:?}",
+        first.dropped,
+    );
+
+    // Second check: the manifest is still published, so it is found and
+    // then dropped. An empty inbox and a deduplicated one are the same
+    // answer without this tally.
+    let second = bob.receive_messages_reporting().await.unwrap();
+    assert!(second.messages.is_empty());
+    assert_eq!(
+        second.dropped.already_seen, 1,
+        "the replay-cache drop must be counted: {:?}",
+        second.dropped,
+    );
+    assert_eq!(second.dropped.total(), 1, "{:?}", second.dropped);
+}
+
+/// The shape that cost hours on 2026-12-21: manifests present, verifying,
+/// addressed to us and unexpired, and not one of them openable. The count
+/// has to separate that from an empty mailbox, because no retry clears it.
+#[tokio::test]
+async fn a_message_whose_chunks_are_gone_is_counted_as_unopenable() {
+    let store = Arc::new(InMemoryDnsStore::new());
+    let alice = make_client("alice-gone", store.clone()).await;
+    let bob = make_client("bob-gone", store.clone()).await;
+
+    alice.publish_identity(false).await.unwrap();
+    bob.publish_identity(false).await.unwrap();
+    alice.refresh_prekeys(10, 3600).await.unwrap();
+    bob.refresh_prekeys(10, 3600).await.unwrap();
+
+    let bob_contact = alice.fetch_identity("bob-gone@mesh.local").await.unwrap();
+    let alice_contact = bob.fetch_identity("alice-gone@mesh.local").await.unwrap();
+    alice.add_contact(bob_contact.clone()).await.unwrap();
+    bob.add_contact(alice_contact).await.unwrap();
+
+    let msg_id = alice.send_message("bob-gone", b"hello").await.unwrap();
+
+    // Take the chunks away and leave the manifest. The manifest still
+    // verifies and still names bob, so every earlier check passes and the
+    // message dies at the fetch.
+    let recipient_id = derive_user_id(&bob_contact.x25519_pk);
+    let key = msg_key(
+        &msg_id,
+        &recipient_id,
+        &alice.ed25519_signing_public_key_hex_bytes(),
+    );
+    for chunk_num in 0..16u32 {
+        let name = chunk_domain(&key, chunk_num, "mesh.local");
+        store.delete_txt_record(&name, None).await.unwrap();
+    }
+
+    let got = bob.receive_messages_reporting().await.unwrap();
+    assert!(
+        got.messages.is_empty(),
+        "the chunks are gone, so nothing can be delivered",
+    );
+    assert_eq!(
+        got.dropped.unopenable, 1,
+        "an unopenable message must be counted, not swallowed: {:?}",
+        got.dropped,
+    );
+}
+
 #[tokio::test]
 async fn tofu_mode_accepts_signature_valid_manifest_without_pinning() {
     // Bob has zero pinned contacts. Alice still sends successfully

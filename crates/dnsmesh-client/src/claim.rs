@@ -511,6 +511,7 @@ impl Failures {
 
     pub(crate) fn with(self, messages: Vec<InboxMessage>) -> Received {
         Received {
+            dropped: Default::default(),
             messages,
             unchecked: self.count,
             error: self.first,
