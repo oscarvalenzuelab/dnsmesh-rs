@@ -504,44 +504,18 @@ impl DnsRecordWriter for DnsUpdateWriter {
         // exists to fix, but the new values still land and the caller still
         // publishes. Failing instead would take working publishing away from
         // every user on an older node, which is a worse outcome than the bug.
-        let refusal = match self.send(message, "replace", name).await {
-            Ok(true) => return Ok(true),
-            Ok(false) => None,
-            Err(e @ NetError::UpdateRejected { .. }) => Some(e),
-            Err(e) => return Err(e),
-        };
-        // Clearing a name has no additive form. Adding nothing and reporting
-        // success would tell the caller the RRset is empty when every record
-        // is still there, which is the one outcome worse than failing.
-        if values.is_empty() {
-            return match refusal {
-                Some(e) => Err(e),
-                None => Ok(false),
-            };
-        }
-        if let Some(NetError::UpdateRejected { rcode, .. }) = &refusal {
-            // Only a server saying it will not or cannot do this is worth
-            // retrying additively. Anything else -- a bad key, a name out of
-            // scope, clock skew -- would fail the adds for the same reason,
-            // and quietly retrying would bury the cause the RCODE carries.
-            // An unrecognised RCODE propagates, which is the safe direction.
-            if rcode != "Query Refused" && rcode != "Not Implemented" {
-                return Err(refusal.expect("matched Some above"));
-            }
-            tracing::warn!(
-                name,
-                %rcode,
-                "this node refused an RRset replace; falling back to an \
-                 additive publish, so superseded values at this name will \
-                 remain until they expire",
-            );
-        }
-        for value in values {
-            if !self.publish_txt_record(name, value, ttl_seconds).await? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        // No additive fallback. Appending when a replace is refused is
+        // exactly the behaviour this method exists to remove: the
+        // superseded values stay advertised, and for prekeys that means
+        // messages encrypted to a key whose private half is gone --
+        // unopenable, permanently, with nothing in the answer saying so.
+        //
+        // Reporting success afterwards would be worse than the append.
+        // The caller asked for a replace; if it did not happen it has to
+        // hear the refusal and its RCODE, which names what to fix. A node
+        // that refuses because the name is at its value cap is fixed on
+        // the node side -- see DNSMeshProtocol#258.
+        self.send(message, "replace", name).await
     }
 
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {

@@ -88,7 +88,12 @@ impl DnsRecordWriter for InMemoryDnsStore {
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {
         let mut guard = self.records.lock();
         let Some(entries) = guard.get_mut(name) else {
-            return Ok(false);
+            // Clearing a name that holds nothing: the postcondition is
+            // already met. Answering false here conflated "I removed
+            // nothing" with "I could not clear it", and a replace built
+            // on the second reading refuses the first publish to a new
+            // name. Deleting one value that is not there is still false.
+            return Ok(value.is_none());
         };
         match value {
             None => {
