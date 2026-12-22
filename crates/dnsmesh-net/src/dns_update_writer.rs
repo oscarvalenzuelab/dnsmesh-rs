@@ -426,14 +426,14 @@ impl DnsRecordWriter for DnsUpdateWriter {
     ) -> Result<bool, NetError> {
         let message = match self.build_publish_message(name, value, ttl_seconds) {
             Ok(msg) => msg,
-            Err(e) => {
-                tracing::warn!(
-                    "DNS UPDATE add for {} aborted: could not assemble: {}",
-                    name,
-                    e
-                );
-                return Ok(false);
-            }
+            // Returned, not logged and discarded. `Ok(false)` from this
+            // writer could only ever mean this branch -- `send` answers
+            // `Ok(true)` or an error -- so it said "the node refused" when
+            // the truth was "nothing was sent, and I know exactly why".
+            // The one reason that reaches here is a name outside the
+            // signing zone, which is a misconfiguration no retry fixes and
+            // which the caller can only report if it is told.
+            Err(e) => return Err(e),
         };
         self.send(message, "add", name).await
     }
@@ -441,14 +441,14 @@ impl DnsRecordWriter for DnsUpdateWriter {
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {
         let message = match self.build_delete_message(name, value) {
             Ok(msg) => msg,
-            Err(e) => {
-                tracing::warn!(
-                    "DNS UPDATE delete for {} aborted: could not assemble: {}",
-                    name,
-                    e
-                );
-                return Ok(false);
-            }
+            // Returned, not logged and discarded. `Ok(false)` from this
+            // writer could only ever mean this branch -- `send` answers
+            // `Ok(true)` or an error -- so it said "the node refused" when
+            // the truth was "nothing was sent, and I know exactly why".
+            // The one reason that reaches here is a name outside the
+            // signing zone, which is a misconfiguration no retry fixes and
+            // which the caller can only report if it is told.
+            Err(e) => return Err(e),
         };
         self.send(message, "delete", name).await
     }
@@ -1098,5 +1098,52 @@ mod tests {
             .expect_err("both transports must fail");
 
         assert_no_answer_naming_both(&err);
+    }
+
+    /// Reported 2026-12-21: an identity on `dmp.dnsmesh.de` had been given
+    /// a TSIG key scoped to `dmp.dnsmesh.pro`, so every publish of its
+    /// identity record was refused before a packet was sent. The user saw
+    /// only "publish failed for identity at id-....dmp.dnsmesh.de". The
+    /// reason existed, in full, and was thrown into a log line.
+    #[tokio::test]
+    async fn a_name_outside_the_zone_tells_the_caller_which_zone() {
+        let writer = DnsUpdateWriter::new(DnsUpdateWriterConfig::new(
+            "dmp.dnsmesh.pro",
+            test_server(),
+            test_key(),
+        ))
+        .unwrap();
+
+        // No network: the name is checked while the message is assembled.
+        let failed = writer
+            .publish_txt_record("id-21d3d18b18dc2827.dmp.dnsmesh.de", "v=dmp1", 300)
+            .await
+            .expect_err("a name outside the signing zone cannot be published");
+
+        let said = failed.to_string();
+        assert!(
+            said.contains("dmp.dnsmesh.pro"),
+            "the caller must be told which zone the key signs for, got: {said}",
+        );
+        assert!(
+            said.contains("dmp.dnsmesh.de"),
+            "and which name was refused, got: {said}",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_outside_the_zone_also_says_why() {
+        let writer = DnsUpdateWriter::new(DnsUpdateWriterConfig::new(
+            "dmp.dnsmesh.pro",
+            test_server(),
+            test_key(),
+        ))
+        .unwrap();
+
+        let failed = writer
+            .delete_txt_record("id-21d3d18b18dc2827.dmp.dnsmesh.de", Some("v=dmp1"))
+            .await
+            .expect_err("a delete outside the signing zone cannot be sent");
+        assert!(failed.to_string().contains("dmp.dnsmesh.pro"));
     }
 }
