@@ -40,7 +40,7 @@ use crate::addressing::{
 };
 use crate::client::DmpClient;
 use crate::error::ClientError;
-use crate::receive::{query_slots, Handoff, InboxMessage, Received, SlotAnswer, Standing};
+use crate::receive::{query_slots, Dropped, Handoff, InboxMessage, Received, SlotAnswer, Standing};
 
 /// Acceptable clock skew when verifying inbound claim freshness. Matches
 /// the Python default in `dmp/core/claim.py` (60 seconds).
@@ -511,7 +511,7 @@ impl Failures {
 
     pub(crate) fn with(self, messages: Vec<InboxMessage>) -> Received {
         Received {
-            dropped: Default::default(),
+            dropped: Dropped::default(),
             messages,
             unchecked: self.count,
             error: self.first,
