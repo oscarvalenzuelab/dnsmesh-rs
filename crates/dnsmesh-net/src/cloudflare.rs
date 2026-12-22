@@ -422,6 +422,54 @@ impl DnsRecordWriter for CloudflarePublisher {
         Ok(true)
     }
 
+    /// Replace by removing this owner's superseded records, then adding.
+    ///
+    /// The trait's default clears the name first, which this writer
+    /// refuses: other senders' manifests share slot names and Cloudflare
+    /// deletes by record id, so there is no "everything at this name"
+    /// that is safe to issue. Without an override every replace here
+    /// would fail, and before that it silently appended -- which is what
+    /// leaves superseded prekeys advertised with their private halves
+    /// gone.
+    ///
+    /// Only records this publisher owns are removed, which is the same
+    /// rule the pruning in `publish_txt_record` follows. With no owner
+    /// tag there is nothing to prove ownership with, so it refuses
+    /// rather than delete somebody else's record.
+    async fn replace_txt_rrset(
+        &self,
+        name: &str,
+        values: &[String],
+        ttl_seconds: u32,
+    ) -> Result<bool, NetError> {
+        let Some(tag) = self.owner_tag.as_deref() else {
+            tracing::warn!(
+                name,
+                "cloudflare publisher has no owner, so it cannot tell its own records \
+                 from anybody else's and will not replace an RRset"
+            );
+            return Ok(false);
+        };
+        let keep: std::collections::HashSet<&str> = values.iter().map(String::as_str).collect();
+        for record in self.find_records(name).await? {
+            if !record.owned_by(tag) {
+                continue;
+            }
+            if keep.iter().any(|v| record.holds(v)) {
+                // Still wanted: publish_txt_record below gives it a new
+                // end rather than a second copy.
+                continue;
+            }
+            self.delete_record(name, &record.id).await?;
+        }
+        for value in values {
+            if !self.publish_txt_record(name, value, ttl_seconds).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {
         // Without a value we cannot tell whose records these are: other
         // senders' manifests share slot names. Refuse, remove nothing.
@@ -489,6 +537,18 @@ impl DnsRecord {
                 == Some(value)
     }
 
+    /// Whether this record carries the owner tag `tag`, whatever its end.
+    ///
+    /// Replacing an RRset has to remove this owner's superseded values
+    /// whether or not they have expired -- that is the point of it --
+    /// while pruning only touches ones that have ended.
+    fn owned_by(&self, tag: &str) -> bool {
+        self.comment
+            .as_deref()
+            .and_then(|c| c.strip_prefix(EXPIRY_COMMENT_PREFIX))
+            .is_some_and(|rest| rest.ends_with(&format!(" owner={tag}")))
+    }
+
     /// Whether this record carries the owner tag `tag` and a recorded end
     /// at or before `now`. Anything else, another owner's record or one
     /// written without an end or owner, never counts.
@@ -552,7 +612,7 @@ mod tests {
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn config_for(server: &MockServer, zone_id: &str) -> CloudflarePublisherConfig {
+    pub(super) fn config_for(server: &MockServer, zone_id: &str) -> CloudflarePublisherConfig {
         CloudflarePublisherConfig {
             zone_id: zone_id.to_string(),
             api_token: Zeroizing::new("test-token".to_string()),
@@ -1277,5 +1337,128 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
         body["ttl"].as_u64().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::tests::config_for;
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // The comment carries a hash of the owner, not the owner itself, so
+    // the fixture has to derive it the same way the publisher does.
+    fn owned(id: &str, content: &str, owner: &str) -> serde_json::Value {
+        let tag = owner_tag(owner);
+        json!({
+            "id": id,
+            "name": "prekeys.id-abc.example.com",
+            "type": "TXT",
+            "content": content,
+            "comment": format!("{EXPIRY_COMMENT_PREFIX}9999999999 owner={tag}"),
+        })
+    }
+
+    /// A replace must take this owner's superseded values away.
+    ///
+    /// The trait default clears the whole name first, which this writer
+    /// refuses because slot names carry other senders' records. Without
+    /// this override every replace fails, and before that it appended --
+    /// which is how a prekey stays advertised after its private half is
+    /// gone, and the messages sent to it can never be opened.
+    #[tokio::test]
+    async fn replace_removes_this_owners_superseded_values() {
+        let server = MockServer::start().await;
+        let zone_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let base = format!("/client/v4/zones/{zone_id}/dns_records");
+
+        Mock::given(method("GET"))
+            .and(path(&base))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "errors": [],
+                "result": [
+                    owned("keep-me", "wanted", "me"),
+                    owned("drop-me", "superseded", "me"),
+                    // Another sender's record at the same name. Deleting
+                    // it is the reason a blanket clear is refused here.
+                    {
+                        "id": "not-mine",
+                        "name": "prekeys.id-abc.example.com",
+                        "type": "TXT",
+                        "content": "somebody-elses",
+                        "comment": format!(
+                            "{EXPIRY_COMMENT_PREFIX}9999999999 owner={}",
+                            owner_tag("them"),
+                        ),
+                    },
+                ],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true, "errors": [], "result": { "id": "x" },
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(&base))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true, "errors": [], "result": { "id": "x" },
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true, "errors": [], "result": { "id": "x" },
+            })))
+            .mount(&server)
+            .await;
+
+        let mut cfg = config_for(&server, zone_id);
+        cfg.owner = Some("me".to_string());
+        let pub_ = CloudflarePublisher::new(cfg).unwrap();
+
+        assert!(pub_
+            .replace_txt_rrset("prekeys.id-abc.example.com", &["wanted".to_string()], 300,)
+            .await
+            .unwrap());
+
+        let deleted: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .map(|r| r.url.path().rsplit('/').next().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            deleted,
+            vec!["drop-me".to_string()],
+            "only this owner's superseded record goes: {deleted:?}",
+        );
+    }
+
+    /// With no owner tag there is nothing to prove ownership with.
+    #[tokio::test]
+    async fn replace_without_an_owner_refuses_rather_than_guessing() {
+        let server = MockServer::start().await;
+        let zone_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let pub_ = CloudflarePublisher::new(config_for(&server, zone_id)).unwrap();
+
+        assert!(
+            !pub_
+                .replace_txt_rrset("prekeys.id-abc.example.com", &["v".to_string()], 300)
+                .await
+                .unwrap(),
+            "it must answer false, not delete somebody else's record",
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "and it must not call the API at all",
+        );
     }
 }
