@@ -2161,6 +2161,23 @@ impl DnsRecordWriter for StuckDelete {
     ) -> Result<bool, dnsmesh_net::NetError> {
         std::future::pending().await
     }
+
+    /// Publishing must still work; it is the unpublish that is stuck.
+    ///
+    /// Without this the trait default clears the name first, through the
+    /// `delete_txt_record` above, so `publish_identity` never returns and
+    /// the test hangs before it reaches the quit it is about. A writer
+    /// that cannot clear a name has to say how a replace is done with
+    /// what it does support -- here, by handing the whole operation to
+    /// the store underneath, whose deletes work.
+    async fn replace_txt_rrset(
+        &self,
+        name: &str,
+        values: &[String],
+        ttl_seconds: u32,
+    ) -> Result<bool, dnsmesh_net::NetError> {
+        self.0.replace_txt_rrset(name, values, ttl_seconds).await
+    }
 }
 
 /// Unpublishing a used prekey waits on the network, and the user may quit
