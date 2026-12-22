@@ -422,88 +422,6 @@ impl DnsRecordWriter for CloudflarePublisher {
         Ok(true)
     }
 
-    /// Replace by clearing this publisher's records at `name`, then adding.
-    ///
-    /// The trait's default clears the name with `delete_txt_record(name,
-    /// None)`, which this writer refuses: that call is also made against
-    /// mailbox slots, where other senders' records share the owner name,
-    /// and Cloudflare deletes by record id so there is no "everything
-    /// here" it can safely issue. This method is narrower than that call
-    /// -- the trait restricts it to a name one identity owns outright --
-    /// so here, and only here, "every record of ours at this name" is a
-    /// thing worth asking for. The owner tag is what tells them apart,
-    /// the same rule the pruning in `publish_txt_record` follows. With no
-    /// owner tag nothing proves ownership, so it refuses rather than
-    /// delete somebody else's record.
-    ///
-    /// Clear-then-add, the same order as the default and for a reason
-    /// worth stating: adding first would mean deciding which of the
-    /// records then at the name are the ones just written, and the only
-    /// thing available to decide that on is their content. Cloudflare
-    /// returns a value longer than 255 bytes split into several
-    /// character-strings, so a content comparison does not recognise the
-    /// record it just created and the replace deletes its own new value.
-    /// Picking by owner tag cannot help: it cannot tell a record written
-    /// a second ago from one written last week. Nothing here compares
-    /// content.
-    ///
-    /// The cost is a window where the name holds none of our values. It
-    /// is accepted: a reader in that window sees no prekeys and comes
-    /// back, where the additive publish this replaces leaves superseded
-    /// prekeys advertised for their full lifetime with their private
-    /// halves already gone, and every message sent to one is lost for
-    /// good.
-    ///
-    /// Concurrency: deletes name the record ids read at the top, so two
-    /// replaces running at once cannot delete a value the other added
-    /// afterwards. Interleaved, they settle as last-writer-wins on a
-    /// name one identity owns, which is the right answer for an RRset.
-    /// Neither can leave the name empty while reporting success.
-    async fn replace_txt_rrset(
-        &self,
-        name: &str,
-        values: &[String],
-        ttl_seconds: u32,
-    ) -> Result<bool, NetError> {
-        let Some(tag) = self.owner_tag.as_deref() else {
-            tracing::warn!(
-                name,
-                "cloudflare publisher has no owner, so it cannot tell its own records \
-                 from anybody else's and will not replace an RRset"
-            );
-            return Ok(false);
-        };
-        let mut foreign = 0usize;
-        for record in self.find_records(name).await? {
-            if record.owned_by(tag) {
-                self.delete_record(name, &record.id).await?;
-            } else {
-                // Not ours to delete: a record written before owner
-                // tagging, or by somebody else. Counted, not touched.
-                foreign += 1;
-            }
-        }
-        for value in values {
-            if !self.publish_txt_record(name, value, ttl_seconds).await? {
-                return Ok(false);
-            }
-        }
-        if foreign > 0 {
-            // The values asked for are published; what is left over is
-            // somebody else's. The name does not hold exactly `values`,
-            // so this is not the replace the caller asked for and saying
-            // otherwise would hide a superseded value still being served.
-            tracing::warn!(
-                name,
-                foreign,
-                "replace left records this publisher does not own, so values it cannot \
-                 account for are still advertised at this name"
-            );
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {
         // Without a value we cannot tell whose records these are: other
         // senders' manifests share slot names. Refuse, remove nothing.
@@ -570,19 +488,6 @@ impl DnsRecord {
                 .and_then(|c| c.strip_suffix('"'))
                 == Some(value)
     }
-
-    /// Whether this record carries the owner tag `tag`, whatever its end.
-    ///
-    /// Replacing an RRset has to remove this owner's superseded values
-    /// whether or not they have expired -- that is the point of it --
-    /// while pruning only touches ones that have ended.
-    fn owned_by(&self, tag: &str) -> bool {
-        self.comment
-            .as_deref()
-            .and_then(|c| c.strip_prefix(EXPIRY_COMMENT_PREFIX))
-            .is_some_and(|rest| rest.ends_with(&format!(" owner={tag}")))
-    }
-
     /// Whether this record carries the owner tag `tag` and a recorded end
     /// at or before `now`. Anything else, another owner's record or one
     /// written without an end or owner, never counts.
@@ -1378,286 +1283,42 @@ mod tests {
 mod replace_tests {
     use super::tests::config_for;
     use super::*;
-    use serde_json::json;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::MockServer;
 
-    // The comment carries a hash of the owner, not the owner itself, so
-    // the fixture has to derive it the same way the publisher does.
-    fn owned(id: &str, content: &str, owner: &str) -> serde_json::Value {
-        let tag = owner_tag(owner);
-        json!({
-            "id": id,
-            "name": "prekeys.id-abc.example.com",
-            "type": "TXT",
-            "content": content,
-            "comment": format!("{EXPIRY_COMMENT_PREFIX}9999999999 owner={tag}"),
-        })
-    }
-
-    /// A replace must take this owner's superseded values away.
+    /// This writer cannot replace an RRset, and says so instead of appending.
     ///
-    /// Before this override the writer appended, which is how a prekey
-    /// stays advertised after its private half is gone and the messages
-    /// sent to it can never be opened. Every record this publisher owns
-    /// goes and the wanted values are written back; a record it does not
-    /// own is counted and left, and means this was not a replace.
+    /// The trait default clears the name with `delete_txt_record(name, None)`,
+    /// which this writer refuses: the API deletes by record id, and names such
+    /// as mailbox slots carry other senders' records, so there is no
+    /// "everything here" that is safe to issue. The default therefore answers
+    /// `Ok(false)` and the caller fails the publish.
+    ///
+    /// That is deliberate. Appending instead would leave a superseded prekey
+    /// advertised after its private half is gone, and every message sent to it
+    /// is lost. Clearing first and adding after would leave a window with no
+    /// prekeys published, and a sender that finds none falls back to the
+    /// recipient's long-term key (`crates/dnsmesh-client/src/send.rs`), losing
+    /// forward secrecy without saying so. A loud failure is the only one of
+    /// the three a user can act on. See issue #58 for the fix.
     #[tokio::test]
-    async fn replace_removes_this_owners_superseded_values() {
+    async fn a_replace_refuses_rather_than_appending_or_emptying_the_name() {
         let server = MockServer::start().await;
         let zone_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-        let base = format!("/client/v4/zones/{zone_id}/dns_records");
-
-        Mock::given(method("GET"))
-            .and(path(&base))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "success": true,
-                "errors": [],
-                "result": [
-                    owned("ours-wanted", "wanted", "me"),
-                    owned("ours-superseded", "superseded", "me"),
-                    // Another sender's record at the same name. Deleting
-                    // it is the reason a blanket clear is refused here.
-                    {
-                        "id": "not-mine",
-                        "name": "prekeys.id-abc.example.com",
-                        "type": "TXT",
-                        "content": "somebody-elses",
-                        "comment": format!(
-                            "{EXPIRY_COMMENT_PREFIX}9999999999 owner={}",
-                            owner_tag("them"),
-                        ),
-                    },
-                ],
-            })))
-            .mount(&server)
-            .await;
-        for m in ["DELETE", "POST", "PUT"] {
-            Mock::given(method(m))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "success": true, "errors": [], "result": { "id": "x" },
-                })))
-                .mount(&server)
-                .await;
-        }
-
         let mut cfg = config_for(&server, zone_id);
         cfg.owner = Some("me".to_string());
         let pub_ = CloudflarePublisher::new(cfg).unwrap();
-
-        // Somebody else's record is still at the name, so it does not
-        // hold exactly `values` and this is not a replace.
-        assert!(
-            !pub_
-                .replace_txt_rrset("prekeys.id-abc.example.com", &["wanted".to_string()], 300,)
-                .await
-                .unwrap(),
-            "a leftover record it cannot remove means the replace did not happen",
-        );
-
-        let requests = server.received_requests().await.unwrap();
-        let mut deleted: Vec<String> = requests
-            .iter()
-            .filter(|r| r.method.as_str() == "DELETE")
-            .map(|r| r.url.path().rsplit('/').next().unwrap().to_string())
-            .collect();
-        deleted.sort();
-        assert_eq!(
-            deleted,
-            vec!["ours-superseded".to_string(), "ours-wanted".to_string()],
-            "every record of ours goes and nobody else's does: {deleted:?}",
-        );
-        assert!(
-            requests.iter().any(|r| {
-                matches!(r.method.as_str(), "POST" | "PUT")
-                    && String::from_utf8_lossy(&r.body).contains("wanted")
-            }),
-            "and the wanted value is written back after the clear",
-        );
-    }
-
-    /// With only this owner's records at the name, the replace is real,
-    /// and nothing is added until the clear has happened.
-    ///
-    /// The order is the point. Adding first would leave the removal loop
-    /// deciding which records are the ones it just wrote, and content is
-    /// the only thing it could decide that on -- see
-    /// `a_value_too_long_for_one_string_is_still_matched_by_owner`.
-    #[tokio::test]
-    async fn replace_succeeds_when_every_record_is_ours() {
-        let server = MockServer::start().await;
-        let zone_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-        let base = format!("/client/v4/zones/{zone_id}/dns_records");
-
-        Mock::given(method("GET"))
-            .and(path(&base))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "success": true,
-                "errors": [],
-                "result": [
-                    owned("ours-wanted", "wanted", "me"),
-                    owned("ours-superseded", "superseded", "me"),
-                ],
-            })))
-            .mount(&server)
-            .await;
-        for m in ["DELETE", "POST", "PUT"] {
-            Mock::given(method(m))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "success": true, "errors": [], "result": { "id": "x" },
-                })))
-                .mount(&server)
-                .await;
-        }
-
-        let mut cfg = config_for(&server, zone_id);
-        cfg.owner = Some("me".to_string());
-        let pub_ = CloudflarePublisher::new(cfg).unwrap();
-
-        assert!(pub_
-            .replace_txt_rrset("prekeys.id-abc.example.com", &["wanted".to_string()], 300)
-            .await
-            .unwrap());
-
-        let requests = server.received_requests().await.unwrap();
-        let last_delete = requests
-            .iter()
-            .rposition(|r| r.method.as_str() == "DELETE")
-            .expect("the clear issues deletes");
-        let first_write = requests
-            .iter()
-            .position(|r| matches!(r.method.as_str(), "POST" | "PUT"))
-            .expect("the adds follow it");
-        assert!(
-            last_delete < first_write,
-            "every delete precedes every add, so no add can be mistaken for an \
-             old value and removed",
-        );
-    }
-
-    /// A value Cloudflare returns split into several character-strings
-    /// is still this owner's record, because nothing here reads content.
-    ///
-    /// Any TXT value over 255 bytes comes back as `"part" "part"`, which
-    /// `DnsRecord::holds` does not match. A replace that added first and
-    /// then removed whatever did not match the wanted values would fail
-    /// to recognise the record it had just written, and delete it -- so
-    /// the name ends up advertising nothing while the call reports
-    /// success. Prekey wires are long enough for this to be the ordinary
-    /// case, not an edge.
-    ///
-    /// The second listing below is what makes this test able to see it:
-    /// it includes the copy the add has just created, as the real API
-    /// would. Without that the destructive order looks identical.
-    #[tokio::test]
-    async fn a_value_too_long_for_one_string_is_still_matched_by_owner() {
-        let server = MockServer::start().await;
-        let zone_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-        let base = format!("/client/v4/zones/{zone_id}/dns_records");
-        let long = "v=dmp1;".to_string() + &"a".repeat(400);
-
-        // Exactly how the API reports it: two quoted strings, space-joined.
-        let split = format!("\"{}\" \"{}\"", &long[..255], &long[255..]);
-        assert!(
-            !DnsRecord {
-                id: "x".into(),
-                content: split.clone(),
-                comment: None,
-            }
-            .holds(&long),
-            "the control for this test: a content comparison does NOT match a \
-             split value, which is why the replace must not use one",
-        );
-
-        // wiremock matches in mount order, so the first listing is
-        // mounted first and bounded to one answer. Every later listing
-        // also carries the copy an add would have created by then, as
-        // the real API would report it.
-        Mock::given(method("GET"))
-            .and(path(&base))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "success": true,
-                "errors": [],
-                "result": [owned("ours-long", &split, "me")],
-            })))
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(&base))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "success": true,
-                "errors": [],
-                "result": [
-                    owned("ours-long", &split, "me"),
-                    owned("fresh-copy", &split, "me"),
-                ],
-            })))
-            .mount(&server)
-            .await;
-        for m in ["DELETE", "POST", "PUT"] {
-            Mock::given(method(m))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "success": true, "errors": [], "result": { "id": "x" },
-                })))
-                .mount(&server)
-                .await;
-        }
-
-        let mut cfg = config_for(&server, zone_id);
-        cfg.owner = Some("me".to_string());
-        let pub_ = CloudflarePublisher::new(cfg).unwrap();
-
-        assert!(
-            pub_.replace_txt_rrset(
-                "prekeys.id-abc.example.com",
-                std::slice::from_ref(&long),
-                300,
-            )
-            .await
-            .unwrap(),
-            "every record at the name is ours, so this is a real replace",
-        );
-
-        let requests = server.received_requests().await.unwrap();
-        let deleted: Vec<String> = requests
-            .iter()
-            .filter(|r| r.method.as_str() == "DELETE")
-            .map(|r| r.url.path().rsplit('/').next().unwrap().to_string())
-            .collect();
-        assert_eq!(
-            deleted,
-            vec!["ours-long".to_string()],
-            "only what was there before the call goes. Deleting `fresh-copy` \
-             would be deleting the value this very call published: {deleted:?}",
-        );
-        assert!(
-            requests.iter().any(|r| {
-                matches!(r.method.as_str(), "POST" | "PUT")
-                    && String::from_utf8_lossy(&r.body).contains(&long)
-            }),
-            "and the long value is published whole, so the name ends up \
-             advertising it rather than nothing",
-        );
-    }
-
-    /// With no owner tag there is nothing to prove ownership with.
-    #[tokio::test]
-    async fn replace_without_an_owner_refuses_rather_than_guessing() {
-        let server = MockServer::start().await;
-        let zone_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-        let pub_ = CloudflarePublisher::new(config_for(&server, zone_id)).unwrap();
 
         assert!(
             !pub_
-                .replace_txt_rrset("prekeys.id-abc.example.com", &["v".to_string()], 300)
+                .replace_txt_rrset("prekeys.id-abc.example.com", &["wanted".to_string()], 300)
                 .await
                 .unwrap(),
-            "it must answer false, not delete somebody else's record",
+            "a replace it cannot perform must answer false",
         );
         assert!(
             server.received_requests().await.unwrap().is_empty(),
-            "and it must not call the API at all",
+            "and it must not have written anything: a partial replace is worse \
+             than a refused one",
         );
     }
 }
