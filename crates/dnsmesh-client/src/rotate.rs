@@ -86,10 +86,11 @@ pub struct RotateOutcome {
     /// re-publish manually).
     /// `None` = no revocation requested (`Routine`).
     pub revocation_published: Option<bool>,
-    /// New-key `IdentityRecord` publish outcome. `false` means the
-    /// rotation chain is on DNS but the new key isn't yet resolvable
-    /// via `identity fetch`; the operator should re-run
-    /// `dnsmesh identity publish` after pointing at the new key.
+    /// New-key `IdentityRecord` published. Always true in an `Ok`
+    /// outcome: it is published before the rotation and the revocation,
+    /// and a writer that cannot replace the identity RRset fails the
+    /// whole call before anything irreversible is announced. Kept so a
+    /// caller reading the outcome does not have to know that.
     pub new_identity_published: bool,
     /// 1-second resolution wall-clock seq embedded in the
     /// RotationRecord. Returned for debug + telemetry; the chain
@@ -157,6 +158,40 @@ impl DmpClient {
         let rotation_wire = rotation
             .sign(&self.crypto, new_crypto)
             .map_err(|e| ClientError::InvalidConfig(format!("RotationRecord sign: {e}")))?;
+        // 1. New-key IdentityRecord, BEFORE anything irreversible.
+        //
+        // Replace, never append: the identity name is owned outright by one
+        // identity, and appending leaves the pre-rotation record beside the
+        // new one, so a resolver can hand a sender the keys this rotation
+        // exists to retire.
+        //
+        // It goes first because not every writer can replace. One that
+        // cannot answers false, and if the rotation and the revocation had
+        // already gone out by then the old key would be announced as dead
+        // while still being the only one advertised -- worst of all for a
+        // compromise, which is when it matters most. Nothing has been
+        // published at this point, so a refusal here is an error and the
+        // identity is left exactly as it was.
+        let versions: &[u8] = if advertise_v2 { &[1, 2] } else { &[1] };
+        let new_identity = make_record(new_crypto, &self.username, Some(now), versions)?;
+        let new_id_wire = new_identity.sign(new_crypto)?;
+        let identity_name = identity_domain(&self.username, &self.domain);
+        if !self
+            .writer
+            .replace_txt_rrset(
+                &identity_name,
+                std::slice::from_ref(&new_id_wire),
+                ttl_seconds,
+            )
+            .await?
+        {
+            return Err(ClientError::PublishFailed {
+                kind: "identity",
+                name: identity_name,
+            });
+        }
+
+        // 2. RotationRecord.
         let rotate_name = rotation_rrset_name_user_identity(&self.username, &self.domain);
         let ok = self
             .writer
@@ -172,11 +207,11 @@ impl DmpClient {
             rotation_record_published: true,
             rotation_publish_error: None,
             revocation_published: None,
-            new_identity_published: false,
+            new_identity_published: true,
             seq: now_ms,
         };
 
-        // 2. RevocationRecord — only for compromise/lost_key. Warn on fail.
+        // 3. RevocationRecord — only for compromise/lost_key. Warn on fail.
         if let Some(reason_code) = reason.revocation_code() {
             let revocation = RevocationRecord {
                 subject_type: SUBJECT_TYPE_USER_IDENTITY,
@@ -202,38 +237,6 @@ impl DmpClient {
                      re-run `dnsmesh identity revoke` to retry"
                 );
             }
-        }
-
-        // 3. New-key IdentityRecord — fresh signed binding for the
-        //    new key at the same id-<hash>.<domain> RRset. Warn on
-        //    fail; the rotation chain is enough for chain-aware
-        //    receivers, but a `dnsmesh identity fetch` won't find the
-        //    new keys until the IdentityRecord re-publishes.
-        let versions: &[u8] = if advertise_v2 { &[1, 2] } else { &[1] };
-        let new_identity = make_record(new_crypto, &self.username, Some(now), versions)?;
-        let new_id_wire = new_identity.sign(new_crypto)?;
-        let identity_name = identity_domain(&self.username, &self.domain);
-        // Replace, never append. The identity name is owned outright by one
-        // identity, and a rotation that appends leaves the pre-rotation
-        // record beside the new one, so a resolver can hand a sender the
-        // superseded keys -- which is the whole thing a rotation is for.
-        let id_ok = self
-            .writer
-            .replace_txt_rrset(
-                &identity_name,
-                std::slice::from_ref(&new_id_wire),
-                ttl_seconds,
-            )
-            .await
-            .unwrap_or(false);
-        outcome.new_identity_published = id_ok;
-        if !id_ok {
-            tracing::warn!(
-                name = identity_name.as_str(),
-                "rotate: new-key IdentityRecord publish failed; chain is on DNS but \
-                 `identity fetch` will return the OLD key until you re-run `identity publish` \
-                 with the new passphrase",
-            );
         }
 
         Ok(outcome)
@@ -485,5 +488,81 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err}").contains("Routine"));
+    }
+
+    /// A writer that cannot replace must abort before anything is announced.
+    ///
+    /// The identity replace goes first for exactly this case. If the
+    /// rotation and the revocation went out and the identity replace then
+    /// refused, the old key would be published as revoked while still
+    /// being the only key advertised. For a compromise that is the worst
+    /// possible outcome, so the call fails and writes nothing at all.
+    #[tokio::test]
+    async fn rotation_on_a_writer_that_cannot_replace_publishes_nothing() {
+        /// Delete-by-name is refused, so the trait default replace refuses
+        /// too. Every publish is recorded, and none should happen.
+        struct RefusesToClear(Arc<parking_lot::Mutex<Vec<String>>>);
+
+        #[async_trait::async_trait]
+        impl dnsmesh_net::DnsRecordWriter for RefusesToClear {
+            async fn publish_txt_record(
+                &self,
+                name: &str,
+                _value: &str,
+                _ttl: u32,
+            ) -> Result<bool, dnsmesh_net::NetError> {
+                self.0.lock().push(name.to_string());
+                Ok(true)
+            }
+
+            async fn delete_txt_record(
+                &self,
+                _name: &str,
+                value: Option<&str>,
+            ) -> Result<bool, dnsmesh_net::NetError> {
+                // Exactly what NodeTokenPublisher and CloudflarePublisher do.
+                Ok(value.is_some())
+            }
+        }
+
+        let published = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let store = Arc::new(InMemoryDnsStore::new());
+        let alice = DmpClient::new(DmpClientConfig {
+            username: "alice-rot-refuse".to_string(),
+            passphrase: "passphrase-for-alice-rot-refuse".to_string(),
+            domain: "mesh.local".to_string(),
+            kdf_salt: Some(salt("alice-rot-refuse")),
+            db_path: None,
+            writer: Arc::new(RefusesToClear(published.clone())),
+            reader: store.clone(),
+            rotation_chain_enabled: false,
+        })
+        .await
+        .unwrap();
+
+        let new_crypto =
+            DmpCrypto::from_passphrase("new-alice-rot-refuse", Some(&salt("alice-rot-refuse")))
+                .unwrap();
+
+        // Compromise: the reason where getting this wrong costs the most.
+        let err = alice
+            .rotate_identity(&new_crypto, RotateReason::Compromise, 3600, 86_400, false)
+            .await
+            .expect_err("a rotation it cannot complete must fail, not half-happen");
+        assert!(
+            matches!(
+                err,
+                ClientError::PublishFailed {
+                    kind: "identity",
+                    ..
+                }
+            ),
+            "and it must name the identity publish as the reason: {err:?}",
+        );
+        assert!(
+            published.lock().is_empty(),
+            "nothing may be announced: no rotation, no revocation, {:?}",
+            published.lock(),
+        );
     }
 }
