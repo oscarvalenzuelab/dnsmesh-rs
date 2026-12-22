@@ -165,11 +165,12 @@ impl DmpClient {
 
         // 2. RotationRecord.
         let rotate_name = rotation_rrset_name_user_identity(&self.username, &self.domain);
-        let ok = self
+        // Same reason as above: an `Err` here must reach the alert too.
+        let wrote_rotation = self
             .writer
             .publish_txt_record(&rotate_name, &rotation_wire, ttl_seconds)
-            .await?;
-        if !ok {
+            .await;
+        if !matches!(wrote_rotation, Ok(true)) {
             // The identity replace above already landed, so this is not a
             // clean no-op and a re-run is not starting from where the
             // operator left off. Name both halves.
@@ -184,10 +185,13 @@ impl DmpClient {
                     ""
                 }
             );
-            return Err(ClientError::PublishFailed {
-                kind: "rotation",
-                name: rotate_name,
-            });
+            return match wrote_rotation {
+                Err(e) => Err(e.into()),
+                _ => Err(ClientError::PublishFailed {
+                    kind: "rotation",
+                    name: rotate_name,
+                }),
+            };
         }
         let mut outcome = RotateOutcome {
             rotation_record_published: true,
@@ -254,15 +258,21 @@ impl DmpClient {
         let new_identity = make_record(new_crypto, &self.username, Some(now), versions)?;
         let new_id_wire = new_identity.sign(new_crypto)?;
         let identity_name = identity_domain(&self.username, &self.domain);
-        if self
+        // Match, do not `?`. A writer can report a refusal either way:
+        // `Ok(false)` from one that declines, `Err` from one that carries
+        // the reason back -- which `DnsUpdateWriter` now does for every
+        // rejection, so it is the common case, not the odd one. Using `?`
+        // here returned before the warning below and it would have gone
+        // unsaid in exactly the case an operator most needs it.
+        let wrote = self
             .writer
             .replace_txt_rrset(
                 &identity_name,
                 std::slice::from_ref(&new_id_wire),
                 ttl_seconds,
             )
-            .await?
-        {
+            .await;
+        if matches!(wrote, Ok(true)) {
             return Ok(());
         }
         // Say the part an operator cannot infer: for a compromise or a lost
@@ -283,10 +293,15 @@ impl DmpClient {
                  and re-run"
             );
         }
-        Err(ClientError::PublishFailed {
-            kind: "identity",
-            name: identity_name,
-        })
+        match wrote {
+            // Keep the writer's own reason: it names the zone, the RCODE or
+            // the HTTP status, which is what says how to fix it.
+            Err(e) => Err(e.into()),
+            _ => Err(ClientError::PublishFailed {
+                kind: "identity",
+                name: identity_name,
+            }),
+        }
     }
 
     /// Publish a standalone `RevocationRecord` for THIS client's
@@ -609,6 +624,88 @@ mod tests {
         assert!(
             published.lock().is_empty(),
             "nothing may be announced: no rotation, no revocation, {:?}",
+            published.lock(),
+        );
+    }
+
+    /// A writer that returns `Err` aborts the same way as one answering false.
+    ///
+    /// `DnsUpdateWriter` carries its rejection back as an error rather than
+    /// `Ok(false)`, so this is the common shape, not the rare one.
+    ///
+    /// What this does NOT cover: whether the "old key is not revoked" alert
+    /// fires. The `?` this replaced returned before that alert, and a
+    /// control proves the point -- putting `?` back leaves this test
+    /// passing, because the caller sees the same error either way and
+    /// nothing is published either way. The alert reaching an operator is
+    /// only in a log line, which is half of why #62 exists.
+    #[tokio::test]
+    async fn a_writer_that_errors_on_the_replace_also_publishes_nothing() {
+        struct ErrsOnReplace(Arc<parking_lot::Mutex<Vec<String>>>);
+
+        #[async_trait::async_trait]
+        impl dnsmesh_net::DnsRecordWriter for ErrsOnReplace {
+            async fn publish_txt_record(
+                &self,
+                name: &str,
+                _value: &str,
+                _ttl: u32,
+            ) -> Result<bool, dnsmesh_net::NetError> {
+                self.0.lock().push(name.to_string());
+                Ok(true)
+            }
+
+            async fn delete_txt_record(
+                &self,
+                _name: &str,
+                _value: Option<&str>,
+            ) -> Result<bool, dnsmesh_net::NetError> {
+                Ok(true)
+            }
+
+            async fn replace_txt_rrset(
+                &self,
+                name: &str,
+                _values: &[String],
+                _ttl: u32,
+            ) -> Result<bool, dnsmesh_net::NetError> {
+                Err(dnsmesh_net::NetError::InvalidName {
+                    name: name.to_string(),
+                    reason: "outside the zone this key signs for".to_string(),
+                })
+            }
+        }
+
+        let published = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let store = Arc::new(InMemoryDnsStore::new());
+        let alice = DmpClient::new(DmpClientConfig {
+            username: "alice-rot-err".to_string(),
+            passphrase: "passphrase-for-alice-rot-err".to_string(),
+            domain: "mesh.local".to_string(),
+            kdf_salt: Some(salt("alice-rot-err")),
+            db_path: None,
+            writer: Arc::new(ErrsOnReplace(published.clone())),
+            reader: store.clone(),
+            rotation_chain_enabled: false,
+        })
+        .await
+        .unwrap();
+
+        let new_crypto =
+            DmpCrypto::from_passphrase("new-alice-rot-err", Some(&salt("alice-rot-err"))).unwrap();
+
+        let err = alice
+            .rotate_identity(&new_crypto, RotateReason::Compromise, 3600, 86_400, false)
+            .await
+            .expect_err("an error from the replace must abort the rotation");
+        // The writer's own reason survives: it names what to fix.
+        assert!(
+            format!("{err}").contains("outside the zone"),
+            "the writer's reason must reach the caller, got: {err}",
+        );
+        assert!(
+            published.lock().is_empty(),
+            "no rotation and no revocation may be announced: {:?}",
             published.lock(),
         );
     }
