@@ -65,7 +65,7 @@ pub async fn run(
         IdentityCmd::RefreshPrekeys { count, ttl } => {
             require_publish(&built)?;
             let n = client.refresh_prekeys(count, ttl).await?;
-            println!("published {n} prekey(s) with ttl={ttl}s");
+            println!("advertising {n} prekey(s) with ttl={ttl}s");
         }
         IdentityCmd::Fetch { address, add } => {
             let contact = client.fetch_identity(&address).await?;

@@ -296,6 +296,28 @@ mod tests {
             }
             self.0.delete_txt_record(name, value).await
         }
+
+        /// Clearing by name is refused, so this writer has to say how a
+        /// replace is done with what it does support, as the trait's
+        /// default cannot: it only knows the clear was refused, not
+        /// whether the name was empty, and guessing either way is how a
+        /// replace comes to report a success it did not perform.
+        async fn replace_txt_rrset(
+            &self,
+            name: &str,
+            values: &[String],
+            ttl_seconds: u32,
+        ) -> Result<bool, dnsmesh_net::NetError> {
+            for existing in self.0.query_txt_record(name).await?.unwrap_or_default() {
+                self.0.delete_txt_record(name, Some(&existing)).await?;
+            }
+            for value in values {
+                if !self.0.publish_txt_record(name, value, ttl_seconds).await? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
     }
 
     #[tokio::test]

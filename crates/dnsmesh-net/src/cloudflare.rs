@@ -488,7 +488,6 @@ impl DnsRecord {
                 .and_then(|c| c.strip_suffix('"'))
                 == Some(value)
     }
-
     /// Whether this record carries the owner tag `tag` and a recorded end
     /// at or before `now`. Anything else, another owner's record or one
     /// written without an end or owner, never counts.
@@ -552,7 +551,7 @@ mod tests {
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn config_for(server: &MockServer, zone_id: &str) -> CloudflarePublisherConfig {
+    pub(super) fn config_for(server: &MockServer, zone_id: &str) -> CloudflarePublisherConfig {
         CloudflarePublisherConfig {
             zone_id: zone_id.to_string(),
             api_token: Zeroizing::new("test-token".to_string()),
@@ -1277,5 +1276,49 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
         body["ttl"].as_u64().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::tests::config_for;
+    use super::*;
+    use wiremock::MockServer;
+
+    /// This writer cannot replace an RRset, and says so instead of appending.
+    ///
+    /// The trait default clears the name with `delete_txt_record(name, None)`,
+    /// which this writer refuses: the API deletes by record id, and names such
+    /// as mailbox slots carry other senders' records, so there is no
+    /// "everything here" that is safe to issue. The default therefore answers
+    /// `Ok(false)` and the caller fails the publish.
+    ///
+    /// That is deliberate. Appending instead would leave a superseded prekey
+    /// advertised after its private half is gone, and every message sent to it
+    /// is lost. Clearing first and adding after would leave a window with no
+    /// prekeys published, and a sender that finds none falls back to the
+    /// recipient's long-term key (`crates/dnsmesh-client/src/send.rs`), losing
+    /// forward secrecy without saying so. A loud failure is the only one of
+    /// the three a user can act on. See issue #58 for the fix.
+    #[tokio::test]
+    async fn a_replace_refuses_rather_than_appending_or_emptying_the_name() {
+        let server = MockServer::start().await;
+        let zone_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let mut cfg = config_for(&server, zone_id);
+        cfg.owner = Some("me".to_string());
+        let pub_ = CloudflarePublisher::new(cfg).unwrap();
+
+        assert!(
+            !pub_
+                .replace_txt_rrset("prekeys.id-abc.example.com", &["wanted".to_string()], 300)
+                .await
+                .unwrap(),
+            "a replace it cannot perform must answer false",
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "and it must not have written anything: a partial replace is worse \
+             than a refused one",
+        );
     }
 }

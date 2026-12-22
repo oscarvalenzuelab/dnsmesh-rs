@@ -85,10 +85,51 @@ impl DnsRecordWriter for InMemoryDnsStore {
         Ok(true)
     }
 
+    /// Replace the whole RRset while holding the lock, in one step.
+    ///
+    /// The trait default is a clear followed by separate adds, so two
+    /// replaces of the same name can interleave and leave the RRset
+    /// holding some values from each while both report success. This
+    /// store keeps everything behind one mutex and does no I/O, so it
+    /// can just do the whole thing inside the lock, and a reader never
+    /// observes the name empty or half-written.
+    async fn replace_txt_rrset(
+        &self,
+        name: &str,
+        values: &[String],
+        ttl_seconds: u32,
+    ) -> Result<bool, NetError> {
+        let expires = current_unix_secs().saturating_add(u64::from(ttl_seconds));
+        let mut guard = self.records.lock();
+        if values.is_empty() {
+            guard.remove(name);
+            return Ok(true);
+        }
+        let mut entries: Vec<Entry> = Vec::with_capacity(values.len());
+        for value in values {
+            // An RRset is a set: a value asked for twice is one record,
+            // the same as a second publish of it would be.
+            if entries.iter().any(|e: &Entry| e.value == *value) {
+                continue;
+            }
+            entries.push(Entry {
+                value: value.clone(),
+                expires_at_secs: expires,
+            });
+        }
+        guard.insert(name.to_string(), entries);
+        Ok(true)
+    }
+
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {
         let mut guard = self.records.lock();
         let Some(entries) = guard.get_mut(name) else {
-            return Ok(false);
+            // Clearing a name that holds nothing: the postcondition is
+            // already met. Answering false here conflated "I removed
+            // nothing" with "I could not clear it", and a replace built
+            // on the second reading refuses the first publish to a new
+            // name. Deleting one value that is not there is still false.
+            return Ok(value.is_none());
         };
         match value {
             None => {
@@ -258,5 +299,84 @@ mod tests {
         let names = store.list_names();
         assert!(names.contains(&"alive.example.com".to_string()));
         assert!(!names.contains(&"dying.example.com".to_string()));
+    }
+
+    /// Two replaces of one name never leave a mixture of both.
+    ///
+    /// The trait default clears and then adds, so a reader between the
+    /// two sees the name empty and a second replace starting there sees
+    /// a half-written RRset. Both calls still report success. This store
+    /// does the whole thing under its mutex, so every observation is one
+    /// of the two sets and nothing else.
+    ///
+    /// Multi-threaded on purpose. The default's awaits all resolve
+    /// immediately, so on the single-threaded runtime `#[tokio::test]`
+    /// gives by default each replace runs to completion in one poll and
+    /// nothing can interleave: the test would pass with no override at
+    /// all and prove nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_replaces_never_leave_a_mixed_rrset() {
+        use std::sync::Arc;
+
+        let store = Arc::new(InMemoryDnsStore::new());
+        let name = "prekeys.id-abc.example.com";
+        let a: Vec<String> = vec!["a1".into(), "a2".into(), "a3".into()];
+        let b: Vec<String> = vec!["b1".into(), "b2".into(), "b3".into()];
+
+        for _ in 0..200 {
+            let (sa, sb, sr) = (store.clone(), store.clone(), store.clone());
+            let (av, bv) = (a.clone(), b.clone());
+            let wa = tokio::spawn(async move { sa.replace_txt_rrset(name, &av, 300).await });
+            let wb = tokio::spawn(async move { sb.replace_txt_rrset(name, &bv, 300).await });
+            let reader = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                for _ in 0..8 {
+                    seen.push(sr.query_txt_record(name).await);
+                    tokio::task::yield_now().await;
+                }
+                seen
+            });
+            wa.await.unwrap().unwrap();
+            wb.await.unwrap().unwrap();
+
+            for observation in reader.await.unwrap() {
+                let Some(values) = observation.unwrap() else {
+                    continue; // never published yet, on the first round
+                };
+                let from_a = values.iter().any(|v| v.starts_with('a'));
+                let from_b = values.iter().any(|v| v.starts_with('b'));
+                assert!(
+                    !(from_a && from_b),
+                    "an RRset holding values from both replaces: {values:?}",
+                );
+                assert_eq!(
+                    values.len(),
+                    3,
+                    "a partly written RRset is visible: {values:?}",
+                );
+            }
+        }
+    }
+
+    /// An RRset is a set, so a value asked for twice is one record.
+    ///
+    /// Not a control for the override: `publish_txt_record` already
+    /// collapses a repeat, so the trait default passes this too. It is
+    /// here to pin the behaviour, not to prove the override is wired.
+    #[tokio::test]
+    async fn replace_collapses_a_repeated_value() {
+        let store = InMemoryDnsStore::new();
+        let values = vec!["same".to_string(), "same".to_string(), "other".to_string()];
+        assert!(store
+            .replace_txt_rrset("id-abc.example.com", &values, 300)
+            .await
+            .unwrap());
+        let mut got = store
+            .query_txt_record("id-abc.example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        got.sort();
+        assert_eq!(got, vec!["other".to_string(), "same".to_string()]);
     }
 }

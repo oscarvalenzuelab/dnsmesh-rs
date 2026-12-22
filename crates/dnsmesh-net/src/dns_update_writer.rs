@@ -173,6 +173,45 @@ impl DnsUpdateWriter {
         ))
     }
 
+    /// Build one UPDATE message that makes the TXT RRset at `name` hold
+    /// exactly `values`.
+    ///
+    /// RFC 2136 §3.4.2.6 applies the update section in order and as a unit,
+    /// so an RRset delete (§2.5.2) followed by the adds (§2.5.1) is an atomic
+    /// replace: no moment exists where the name resolves empty. Doing it as
+    /// two messages instead would leave a window in which an identity has no
+    /// published prekeys, and a sender arriving in that window gets nothing.
+    ///
+    /// `values` empty just clears the RRset.
+    fn build_replace_message(
+        &self,
+        name: &str,
+        values: &[String],
+        ttl: u32,
+    ) -> Result<Message, NetError> {
+        let owner = parse_owner(name)?;
+        if !self.zone.zone_of(&owner) {
+            return Err(NetError::InvalidName {
+                name: name.to_string(),
+                reason: format!("name is not within zone {}", self.zone),
+            });
+        }
+        let gone = Record::from_rdata(owner.clone(), 0, RData::Update0(RecordType::TXT));
+        let mut message =
+            hickory_proto::op::update_message::delete_rrset(gone, self.zone.clone(), true);
+        // `txt_strings` splits anything over 255 bytes into several
+        // character-strings, the same way the additive path does.
+        let adds: Vec<Record> = values
+            .iter()
+            .map(|value| {
+                let txt = TXT::new(txt_strings(value));
+                Record::from_rdata(owner.clone(), ttl, RData::TXT(txt))
+            })
+            .collect();
+        hickory_proto::op::UpdateMessage::add_updates(&mut message, adds);
+        Ok(message)
+    }
+
     /// Build the in-memory UPDATE message for a TXT delete (whole RRset
     /// or specific RR). Pulled out for testability — see
     /// [`Self::build_publish_message`].
@@ -438,6 +477,42 @@ impl DnsRecordWriter for DnsUpdateWriter {
         self.send(message, "add", name).await
     }
 
+    async fn replace_txt_rrset(
+        &self,
+        name: &str,
+        values: &[String],
+        ttl_seconds: u32,
+    ) -> Result<bool, NetError> {
+        let message = match self.build_replace_message(name, values, ttl_seconds) {
+            Ok(msg) => msg,
+            Err(e) => {
+                tracing::warn!(
+                    "DNS UPDATE replace for {} aborted: could not assemble: {}",
+                    name,
+                    e
+                );
+                return Ok(false);
+            }
+        };
+        // A node that predates RRset-delete support refuses the whole packet,
+        // adds included. Measured against a live node on 2026-12-22: the
+        // identity name accepted the same delete-then-add and the prekey name
+        // answered REFUSED, so support is not uniform even within one server.
+        //
+        // No additive fallback. Appending when a replace is refused is
+        // exactly the behaviour this method exists to remove: the
+        // superseded values stay advertised, and for prekeys that means
+        // messages encrypted to a key whose private half is gone --
+        // unopenable, permanently, with nothing in the answer saying so.
+        //
+        // Reporting success afterwards would be worse than the append.
+        // The caller asked for a replace; if it did not happen it has to
+        // hear the refusal and its RCODE, which names what to fix. A node
+        // that refuses because the name is at its value cap is fixed on
+        // the node side -- see DNSMeshProtocol#258.
+        self.send(message, "replace", name).await
+    }
+
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {
         let message = match self.build_delete_message(name, value) {
             Ok(msg) => msg,
@@ -570,6 +645,98 @@ mod tests {
             test_key(),
         ))
         .unwrap();
+    }
+
+    /// The replace must be ONE message: an RRset delete followed by the adds.
+    /// Sent as two messages there is a window in which the name resolves
+    /// empty, and a sender arriving in it gets no prekeys at all.
+    #[test]
+    fn replace_is_one_delete_then_the_adds() {
+        let writer = DnsUpdateWriter::new(DnsUpdateWriterConfig::new(
+            "example.com.",
+            test_server(),
+            test_key(),
+        ))
+        .unwrap();
+        let values = vec!["one".to_string(), "two".to_string(), "three".to_string()];
+        let msg = writer
+            .build_replace_message("prekeys.id-abc.example.com", &values, 3600)
+            .unwrap();
+        // Through the wire, so this is what a server would actually read.
+        let parsed = Message::from_vec(&msg.to_vec().expect("serialize")).expect("parse");
+        let updates = &parsed.authorities;
+
+        assert_eq!(
+            updates.len(),
+            values.len() + 1,
+            "expected one RRset delete plus one add per value, got {updates:#?}",
+        );
+
+        // RFC 2136 §2.5.2: the delete is CLASS ANY, TTL 0, empty RDATA, and
+        // it must come FIRST or it would wipe the records just added.
+        let del = &updates[0];
+        assert_eq!(del.dns_class, DNSClass::ANY, "first record must delete");
+        assert_eq!(del.ttl, 0);
+        assert_eq!(del.record_type(), RecordType::TXT);
+        assert!(
+            matches!(del.data, RData::Update0(RecordType::TXT)),
+            "the delete must carry no rdata, got {:?}",
+            del.data,
+        );
+
+        // Then the adds, in order, at the real TTL and class IN.
+        for (add, want) in updates[1..].iter().zip(&values) {
+            assert_eq!(add.dns_class, DNSClass::IN, "adds must be class IN");
+            assert_eq!(add.ttl, 3600);
+            let RData::TXT(txt) = &add.data else {
+                panic!("add must be TXT, got {:?}", add.data);
+            };
+            let joined: Vec<u8> = txt.txt_data.iter().flat_map(|b| b.to_vec()).collect();
+            assert_eq!(String::from_utf8_lossy(&joined), **want);
+        }
+    }
+
+    #[test]
+    fn replace_with_no_values_only_clears() {
+        let writer = DnsUpdateWriter::new(DnsUpdateWriterConfig::new(
+            "example.com.",
+            test_server(),
+            test_key(),
+        ))
+        .unwrap();
+        let msg = writer
+            .build_replace_message("prekeys.id-abc.example.com", &[], 3600)
+            .unwrap();
+        let parsed = Message::from_vec(&msg.to_vec().unwrap()).unwrap();
+        assert_eq!(
+            parsed.authorities.len(),
+            1,
+            "an empty replace is just the delete",
+        );
+        let only = &parsed.authorities[0];
+        assert_eq!(
+            only.dns_class,
+            DNSClass::ANY,
+            "and that one record must BE the delete, not an add",
+        );
+        assert!(matches!(only.data, RData::Update0(RecordType::TXT)));
+    }
+
+    #[test]
+    fn replace_refuses_a_name_outside_the_zone() {
+        let writer = DnsUpdateWriter::new(DnsUpdateWriterConfig::new(
+            "example.com.",
+            test_server(),
+            test_key(),
+        ))
+        .unwrap();
+        let err = writer
+            .build_replace_message("prekeys.id-abc.evil.test", &["x".to_string()], 3600)
+            .unwrap_err();
+        assert!(
+            matches!(err, NetError::InvalidName { .. }),
+            "a replace outside the zone must be refused, not signed: got {err:?}",
+        );
     }
 
     #[test]
