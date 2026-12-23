@@ -23,9 +23,10 @@
 //!   not a transport problem. Each attempt signs its own copy of the
 //!   UPDATE, so the TCP send carries a fresh TSIG rather than a replay of
 //!   the UDP one.
-//! - Failures come back as errors carrying their cause. A reply from the
-//!   server that is not NOERROR, or that cannot be verified, is
-//!   [`NetError::UpdateRejected`]. No usable reply on either transport
+//! - Failures come back as errors carrying their cause. A verified reply
+//!   that is not NOERROR is [`NetError::UpdateRejected`]. A reply that
+//!   cannot be verified with our key is [`NetError::UpdateUnauthorized`]:
+//!   the node refused the login key itself. No usable reply on either transport
 //!   (silence, a refused connect, a stream closed or reset) is
 //!   [`NetError::UpdateNoResponse`], naming what happened on each. An
 //!   owner name outside the zone is the one case still reported as
@@ -265,10 +266,12 @@ impl DnsUpdateWriter {
                 // unsigned NOTAUTH/BADKEY that fails TSIG verification).
                 // The server answered, so no TCP retry.
                 tracing::warn!("DNS UPDATE UDP for {}/{} failed: {}", op, name, e);
-                return Err(NetError::UpdateRejected {
+                // A reply that cannot be verified with our key means the
+                // node refused the key itself (unsigned BADKEY/BADSIG).
+                return Err(NetError::UpdateUnauthorized {
                     name: name.to_string(),
                     server: self.server.to_string(),
-                    rcode: format!("unusable reply over UDP: {e}"),
+                    detail: format!("unusable reply over UDP: {e}"),
                 });
             }
         };
@@ -291,10 +294,12 @@ impl DnsUpdateWriter {
                     udp_leg,
                     e
                 );
-                return Err(NetError::UpdateRejected {
+                // A reply that cannot be verified with our key means the
+                // node refused the key itself (unsigned BADKEY/BADSIG).
+                return Err(NetError::UpdateUnauthorized {
                     name: name.to_string(),
                     server: self.server.to_string(),
-                    rcode: format!("unusable reply over TCP: {e}"),
+                    detail: format!("unusable reply over TCP: {e}"),
                 });
             }
         };
@@ -1206,10 +1211,20 @@ mod tests {
                 .expect_err(case);
             udp_server.join().unwrap();
 
-            assert!(
-                matches!(err, NetError::UpdateRejected { .. }),
-                "{case}: a server answer must be UpdateRejected, got {err:?}"
-            );
+            if case == "NOTAUTH with unsigned BADKEY" {
+                // Not verifiable with our key: the key itself was refused.
+                assert!(
+                    matches!(err, NetError::UpdateUnauthorized { .. }),
+                    "{case}: an unverifiable refusal must be UpdateUnauthorized, got {err:?}"
+                );
+            } else {
+                // Signed with our key, so the key works; this is a refusal
+                // of the request, not of the login.
+                assert!(
+                    matches!(err, NetError::UpdateRejected { .. }),
+                    "{case}: a verified server answer must be UpdateRejected, got {err:?}"
+                );
+            }
             assert_no_tcp_connection(&tcp, case);
         }
     }

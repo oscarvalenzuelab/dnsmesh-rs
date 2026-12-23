@@ -17,6 +17,7 @@ pub mod composite_reader;
 pub mod dns_update_writer;
 pub mod error;
 pub mod fanout_writer;
+pub mod gated_writer;
 pub mod memory;
 #[cfg(feature = "cloudflare")]
 pub mod node_token;
@@ -31,6 +32,7 @@ pub use composite_reader::CompositeReader;
 pub use dns_update_writer::{DnsUpdateWriter, DnsUpdateWriterConfig};
 pub use error::NetError;
 pub use fanout_writer::{FanoutWriter, Quorum};
+pub use gated_writer::GatedWriter;
 pub use memory::InMemoryDnsStore;
 #[cfg(feature = "cloudflare")]
 pub use node_token::{NodeTokenPublisher, NodeTokenPublisherConfig};

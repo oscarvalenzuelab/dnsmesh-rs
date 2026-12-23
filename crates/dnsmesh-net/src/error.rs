@@ -37,6 +37,25 @@ pub enum NetError {
         server: String,
         rcode: String,
     },
+    /// The server answered a DNS UPDATE with a reply that could not be
+    /// verified with this computer's login (TSIG) key: an unsigned BADKEY or
+    /// BADSIG, or a reply the library cannot read for that reason. The node
+    /// keeps one working key per account and a new registration replaces it,
+    /// so this means another computer took over the account, or every
+    /// computer was signed out. A reply that verifies (even NOTAUTH or
+    /// BADTIME) proves the key still works and is [`NetError::UpdateRejected`].
+    #[error("{server} refused the login key for {name}: {detail}")]
+    UpdateUnauthorized {
+        name: String,
+        server: String,
+        detail: String,
+    },
+    /// A write was not sent because this computer is not the one in use for
+    /// the account. See [`crate::GatedWriter`].
+    #[error(
+        "this computer is not the one in use for this account; nothing was written for {name}"
+    )]
+    NotInUseHere { name: String },
     /// No answer came back to a DNS UPDATE over any transport tried. This is
     /// a network-path problem, not a verdict from the server, so it is kept
     /// apart from [`NetError::UpdateRejected`]: the reader should look at
