@@ -293,11 +293,25 @@ mod tests {
         // real use (the first batch is hours old by then), so "newest" has a
         // single right answer.
         client.refresh_prekeys(50, 3600).await.unwrap();
-        let first: HashSet<u32> = client.prekeys.list_live_ids().unwrap().into_iter().collect();
+        let first: HashSet<u32> = client
+            .prekeys
+            .list_live_ids()
+            .unwrap()
+            .into_iter()
+            .collect();
         let n = client.refresh_prekeys(50, 7200).await.unwrap();
-        let held: HashSet<u32> = client.prekeys.list_live_ids().unwrap().into_iter().collect();
+        let held: HashSet<u32> = client
+            .prekeys
+            .list_live_ids()
+            .unwrap()
+            .into_iter()
+            .collect();
         let second: HashSet<u32> = held.difference(&first).copied().collect();
-        assert_eq!(second.len(), 50, "the second refresh must add 50 new prekeys");
+        assert_eq!(
+            second.len(),
+            50,
+            "the second refresh must add 50 new prekeys"
+        );
 
         let advertised: HashSet<u32> = store
             .query_txt_record(&name)
@@ -317,7 +331,11 @@ mod tests {
             MAX_ADVERTISED_PREKEYS,
             "a node refuses a name holding more than {MAX_ADVERTISED_PREKEYS} values",
         );
-        assert_eq!(n as usize, advertised.len(), "the return value is what was advertised");
+        assert_eq!(
+            n as usize,
+            advertised.len(),
+            "the return value is what was advertised"
+        );
         assert!(
             second.is_subset(&advertised),
             "every prekey from the newer batch must be advertised before any older one",

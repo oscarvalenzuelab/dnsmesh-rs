@@ -313,9 +313,7 @@ impl PrekeyStore {
              WHERE exp > ?1 AND wire_record IS NOT NULL AND wire_record != '' \
              ORDER BY exp DESC, prekey_id DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![i64_secs(now), limit], |row| {
-            row.get::<_, i64>(0)
-        })?;
+        let rows = stmt.query_map(params![i64_secs(now), limit], |row| row.get::<_, i64>(0))?;
         let mut out = Vec::new();
         for r in rows {
             let id = u32::try_from(r?).map_err(|_| StorageError::CorruptBlobLength {
@@ -415,7 +413,10 @@ mod tests {
 
         let got = s.newest_publishable_ids(3).unwrap();
         assert_eq!(got.len(), 3, "the limit must hold");
-        assert!(!got.contains(&unsigned), "a key with no wire record was chosen");
+        assert!(
+            !got.contains(&unsigned),
+            "a key with no wire record was chosen"
+        );
         let newer_signed: Vec<u32> = newer[1..].iter().map(|e| e.prekey.prekey_id).collect();
         assert!(
             newer_signed.iter().all(|id| got.contains(id)),
@@ -425,8 +426,14 @@ mod tests {
             older.iter().any(|e| got.contains(&e.prekey.prekey_id)),
             "the third place goes to an earlier key once the later ones run out",
         );
-        assert_eq!(&got[..2].iter().copied().collect::<std::collections::HashSet<_>>(),
-            &newer_signed.iter().copied().collect(), "latest expiry first");
+        assert_eq!(
+            &got[..2]
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>(),
+            &newer_signed.iter().copied().collect(),
+            "latest expiry first"
+        );
     }
 
     #[test]
