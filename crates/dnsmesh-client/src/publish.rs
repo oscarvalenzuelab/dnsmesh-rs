@@ -79,8 +79,11 @@ impl DmpClient {
     /// `ttl_seconds` sets the signed expiry and the stored one, and is passed
     /// to the writer as the record's TTL, matching Python `refresh_prekeys`.  Returns the
     /// number of prekeys the name now advertises, which is not just the batch
-    /// this call generated: the RRset is rebuilt from the live set, so a
-    /// refresh of 10 against a pool of 10 still live answers 20. At most
+    /// this call generated: the RRset is rebuilt from the live, publishable
+    /// set, so a refresh of 10 against a pool of 10 still live and
+    /// publishable answers 20. Prekeys from before
+    /// [`Self::start_new_activation`] still open messages but are not counted
+    /// or advertised. At most
     /// [`MAX_ADVERTISED_PREKEYS`] are advertised, the ones that expire last,
     /// and `count` is capped to the same number. Also deletes private halves
     /// too old for any message to still need them.

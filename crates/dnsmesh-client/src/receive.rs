@@ -343,7 +343,8 @@ impl DmpClient {
     ///
     /// On a successful decrypt the replay cache learns the
     /// `(sender_spk, msg_id)` pair and the prekey it used (if any) is
-    /// retired: unpublished now, refused after ten minutes, and deleted from
+    /// retired: unpublished now (skipped on a computer that is not the one in
+    /// use, which writes nothing), refused after ten minutes, and deleted from
     /// the local store by the next receive after that. That is the
     /// forward-secrecy property: once it is deleted, a compromise of the
     /// long-term key cannot recover this message.
