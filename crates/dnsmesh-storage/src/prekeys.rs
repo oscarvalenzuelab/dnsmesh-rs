@@ -297,6 +297,36 @@ impl PrekeyStore {
         }
         Ok(out)
     }
+
+    /// IDs of the `limit` unexpired prekeys that expire last and have a
+    /// signed wire record, latest expiry first.
+    ///
+    /// These are the prekeys worth advertising when a name can hold only
+    /// `limit` values. A prekey with no wire record cannot be published, so
+    /// it does not take one of the `limit` places.
+    pub fn newest_publishable_ids(&self, limit: usize) -> Result<Vec<u32>, StorageError> {
+        let now = unix_now();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT prekey_id FROM prekeys \
+             WHERE exp > ?1 AND wire_record IS NOT NULL AND wire_record != '' \
+             ORDER BY exp DESC, prekey_id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![i64_secs(now), limit], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let id = u32::try_from(r?).map_err(|_| StorageError::CorruptBlobLength {
+                field: "prekeys.prekey_id",
+                expected: 4,
+                actual: 8,
+            })?;
+            out.push(id);
+        }
+        Ok(out)
+    }
 }
 
 fn allocate_prekey_id(tx: &rusqlite::Transaction<'_>) -> Result<u32, StorageError> {
@@ -369,6 +399,34 @@ mod tests {
         let mut expected: Vec<u32> = pool.iter().map(|p| p.prekey.prekey_id).collect();
         expected.sort_unstable();
         assert_eq!(s.list_live_ids().unwrap(), expected);
+    }
+
+    #[test]
+    fn newest_publishable_ids_orders_by_expiry_limits_and_skips_unsigned() {
+        let s = store();
+        let older = s.generate_pool(3, 3600).unwrap();
+        let newer = s.generate_pool(3, 7200).unwrap();
+        // One of the newer keys has no wire record, so it cannot be published
+        // and must not take a place.
+        for entry in older.iter().chain(newer.iter().skip(1)) {
+            s.record_wire(entry.prekey.prekey_id, "wire").unwrap();
+        }
+        let unsigned = newer[0].prekey.prekey_id;
+
+        let got = s.newest_publishable_ids(3).unwrap();
+        assert_eq!(got.len(), 3, "the limit must hold");
+        assert!(!got.contains(&unsigned), "a key with no wire record was chosen");
+        let newer_signed: Vec<u32> = newer[1..].iter().map(|e| e.prekey.prekey_id).collect();
+        assert!(
+            newer_signed.iter().all(|id| got.contains(id)),
+            "both signed later-expiring keys must come before any earlier one",
+        );
+        assert!(
+            older.iter().any(|e| got.contains(&e.prekey.prekey_id)),
+            "the third place goes to an earlier key once the later ones run out",
+        );
+        assert_eq!(&got[..2].iter().copied().collect::<std::collections::HashSet<_>>(),
+            &newer_signed.iter().copied().collect(), "latest expiry first");
     }
 
     #[test]

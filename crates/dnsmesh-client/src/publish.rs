@@ -20,6 +20,17 @@ use crate::error::ClientError;
 /// would just delay rotations without saving meaningful work.
 pub const DEFAULT_IDENTITY_TTL_SECONDS: u32 = 86_400;
 
+/// Most prekeys the prekey RRset advertises at once.
+///
+/// A node refuses any UPDATE that would leave more than
+/// `DMP_MAX_VALUES_PER_NAME` values at one name, and that defaults to 64.
+/// A refresh republishes the whole live pool, and the pool still holds the
+/// previous batch until it expires, so without this cap a refresh of 50
+/// against 59 live prekeys asked for 109 and was refused with REFUSED. The
+/// prekeys left out keep their private halves until they expire, so a sender
+/// that fetched one earlier can still be opened.
+pub const MAX_ADVERTISED_PREKEYS: usize = 64;
+
 impl DmpClient {
     /// Publish this client's signed [`dnsmesh_core::identity::IdentityRecord`]
     /// TXT to its identity DNS name (`id-<sha256(username)[:16]>.<domain>`).
@@ -58,11 +69,12 @@ impl DmpClient {
     ///
     /// `ttl_seconds` sets the signed expiry and the stored one, and is passed
     /// to the writer as the record's TTL, matching Python `refresh_prekeys`.  Returns the
-    /// number of prekeys the name now advertises, which is the whole live pool
-    /// and not just the batch this call generated: the RRset is rebuilt from
-    /// the live set, so a refresh of 10 against a pool of 10 still live
-    /// answers 20. Also deletes private halves too old for any message to
-    /// still need them.
+    /// number of prekeys the name now advertises, which is not just the batch
+    /// this call generated: the RRset is rebuilt from the live set, so a
+    /// refresh of 10 against a pool of 10 still live answers 20. At most
+    /// [`MAX_ADVERTISED_PREKEYS`] are advertised, the ones that expire last,
+    /// and `count` is capped to the same number. Also deletes private halves
+    /// too old for any message to still need them.
     pub async fn refresh_prekeys(&self, count: u32, ttl_seconds: u64) -> Result<u32, ClientError> {
         let ttl = if ttl_seconds == 0 {
             DEFAULT_PREKEY_TTL_SECONDS
@@ -72,7 +84,8 @@ impl DmpClient {
         self.prekeys.cleanup_expired()?;
         // u32 wide enough for u32::MAX prekeys on the wire; cap at usize for the
         // local pool generator.
-        let pool = self.prekeys.generate_pool(count as usize, ttl)?;
+        let count = (count as usize).min(MAX_ADVERTISED_PREKEYS);
+        let pool = self.prekeys.generate_pool(count, ttl)?;
         let name = prekey_rrset_name(&self.username, &self.domain);
         // ttl_seconds in seconds; convert to u32 with saturation. 24h fits in u32
         // trivially; senders publishing a >136-year TTL get clamped, which is the
@@ -94,9 +107,15 @@ impl DmpClient {
         // published while the local store kept only the newest, so most of an
         // advertised pool had no private half left. Rebuilding the RRset from
         // the live set also repairs an identity that has already drifted.
-        let live = self.prekeys.list_live_ids()?;
-        let mut wires: Vec<String> = Vec::with_capacity(live.len());
-        for prekey_id in live {
+        //
+        // Only the newest MAX_ADVERTISED_PREKEYS: a node refuses a name holding
+        // more, and refusing the whole UPDATE left the identity with nothing
+        // fresh advertised at all.
+        let advertised = self
+            .prekeys
+            .newest_publishable_ids(MAX_ADVERTISED_PREKEYS)?;
+        let mut wires: Vec<String> = Vec::with_capacity(advertised.len());
+        for prekey_id in advertised {
             if let Some(wire) = self.prekeys.get_wire(prekey_id)? {
                 wires.push(wire);
             }
@@ -119,6 +138,7 @@ impl DmpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use dnsmesh_core::identity::IdentityRecord;
@@ -254,6 +274,71 @@ mod tests {
         assert_eq!(
             seen, live,
             "DNS must advertise exactly the prekeys held locally",
+        );
+    }
+
+    /// The app's own refresh, done twice inside one prekey lifetime: 50, then
+    /// 50 more while the first 50 are still live. The second refresh used to
+    /// write all 100 to the name, and a node refuses any name left holding more
+    /// than 64 values, so the user got REFUSED and nothing fresh was advertised.
+    /// Measured on dmp.dnsmesh.io, 2026-12-22.
+    #[tokio::test]
+    async fn a_second_refresh_advertises_at_most_the_node_limit_newest_first() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let client = make_client("erin", store.clone()).await;
+        let name = prekey_rrset_name(&client.username, &client.domain);
+        let spk = client.crypto.signing_public_key_bytes();
+
+        // The second batch must expire later than the first, as it does in
+        // real use (the first batch is hours old by then), so "newest" has a
+        // single right answer.
+        client.refresh_prekeys(50, 3600).await.unwrap();
+        let first: HashSet<u32> = client.prekeys.list_live_ids().unwrap().into_iter().collect();
+        let n = client.refresh_prekeys(50, 7200).await.unwrap();
+        let held: HashSet<u32> = client.prekeys.list_live_ids().unwrap().into_iter().collect();
+        let second: HashSet<u32> = held.difference(&first).copied().collect();
+        assert_eq!(second.len(), 50, "the second refresh must add 50 new prekeys");
+
+        let advertised: HashSet<u32> = store
+            .query_txt_record(&name)
+            .await
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                Prekey::parse_and_verify(r, &spk)
+                    .expect("advertised prekey must verify")
+                    .prekey_id
+            })
+            .collect();
+
+        assert_eq!(
+            advertised.len(),
+            MAX_ADVERTISED_PREKEYS,
+            "a node refuses a name holding more than {MAX_ADVERTISED_PREKEYS} values",
+        );
+        assert_eq!(n as usize, advertised.len(), "the return value is what was advertised");
+        assert!(
+            second.is_subset(&advertised),
+            "every prekey from the newer batch must be advertised before any older one",
+        );
+        // The direction that loses mail: never advertise a key not held.
+        assert!(
+            advertised.is_subset(&held),
+            "DNS advertises a prekey whose private half is not held locally",
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_prekeys_never_generates_more_than_it_can_advertise() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let client = make_client("frank", store.clone()).await;
+        let n = client.refresh_prekeys(100, 3600).await.unwrap();
+        assert_eq!(n as usize, MAX_ADVERTISED_PREKEYS);
+        assert_eq!(
+            client.prekeys.count_live().unwrap() as usize,
+            MAX_ADVERTISED_PREKEYS,
+            "prekeys beyond the advertised limit would be generated, held and never used",
         );
     }
 
