@@ -354,8 +354,8 @@ mod tests {
         let n = client.refresh_prekeys(100, 3600).await.unwrap();
         assert_eq!(n as usize, MAX_ADVERTISED_PREKEYS);
         assert_eq!(
-            client.prekeys.count_live().unwrap() as usize,
-            MAX_ADVERTISED_PREKEYS,
+            client.prekeys.count_live().unwrap(),
+            MAX_ADVERTISED_PREKEYS as u64,
             "prekeys beyond the advertised limit would be generated, held and never used",
         );
     }
