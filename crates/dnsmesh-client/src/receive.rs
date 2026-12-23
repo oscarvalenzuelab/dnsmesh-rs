@@ -762,6 +762,11 @@ impl DmpClient {
         match self.writer.delete_txt_record(&name, Some(&wire)).await {
             Ok(true) => {}
             Ok(false) => tracing::warn!(prekey_id, name, "used prekey was not unpublished"),
+            // Expected on a computer that is not the one in use: the
+            // computer in use manages the published pool.
+            Err(dnsmesh_net::NetError::NotInUseHere { .. }) => {
+                tracing::debug!(prekey_id, name, "not in use here; prekey left published");
+            }
             Err(e) => {
                 tracing::warn!(prekey_id, name, error = %e, "used prekey was not unpublished");
             }

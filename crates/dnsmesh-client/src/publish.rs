@@ -152,7 +152,7 @@ mod tests {
 
     use dnsmesh_core::identity::IdentityRecord;
     use dnsmesh_core::prekeys::Prekey;
-    use dnsmesh_net::{DnsRecordReader, InMemoryDnsStore};
+    use dnsmesh_net::{DnsRecordReader, DnsRecordWriter, InMemoryDnsStore};
 
     use crate::client::DmpClientConfig;
 
@@ -443,5 +443,53 @@ mod tests {
         assert_eq!(bob.prekeys.count_live().unwrap(), 1);
         assert_eq!(bob.receive_messages().await.unwrap().len(), 1);
         assert_eq!(bob.prekeys.count_live().unwrap(), 0);
+    }
+
+    /// On a computer that is not the one in use, opening a message still
+    /// retires the prekey's private half locally (forward secrecy is
+    /// unchanged), but nothing is deleted on the node: the write gate
+    /// refuses it, and the record stays for the computer in use to manage.
+    #[tokio::test]
+    async fn opening_a_message_when_not_in_use_retires_locally_only() {
+        use dnsmesh_net::GatedWriter;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let store = Arc::new(InMemoryDnsStore::new());
+        let in_use = Arc::new(AtomicBool::new(true));
+        let gated: Arc<dyn DnsRecordWriter> =
+            Arc::new(GatedWriter::new(store.clone(), in_use.clone()));
+        let cfg = DmpClientConfig {
+            username: "gus".to_string(),
+            passphrase: "passphrase-for-gus".to_string(),
+            domain: "mesh.local".to_string(),
+            kdf_salt: Some(salt_bytes("gus")),
+            db_path: None,
+            writer: gated,
+            reader: store.clone(),
+            rotation_chain_enabled: false,
+        };
+        let gus = DmpClient::new(cfg).await.unwrap();
+        gus.publish_identity(false).await.unwrap();
+        gus.refresh_prekeys(1, 3600).await.unwrap();
+        let contact = gus.fetch_identity("gus@mesh.local").await.unwrap();
+        gus.add_contact(contact).await.unwrap();
+        gus.send_message("gus@mesh.local", b"hi").await.unwrap();
+        let name = prekey_rrset_name(&gus.username, &gus.domain);
+        let before = store.query_txt_record(&name).await.unwrap().unwrap();
+        assert_eq!(before.len(), 1);
+
+        in_use.store(false, Ordering::SeqCst);
+        let got = gus.receive_messages().await.unwrap();
+        assert_eq!(got.len(), 1, "the message must still be delivered");
+        assert_eq!(
+            gus.prekeys.count_live().unwrap(),
+            0,
+            "the private half must still be retired locally"
+        );
+        assert_eq!(
+            store.query_txt_record(&name).await.unwrap().unwrap(),
+            before,
+            "a computer not in use deleted a record on the node"
+        );
     }
 }
