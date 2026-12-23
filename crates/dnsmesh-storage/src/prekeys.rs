@@ -298,6 +298,21 @@ impl PrekeyStore {
         Ok(out)
     }
 
+    /// Stop publishing every prekey currently held, without deleting any.
+    ///
+    /// Used when this computer takes over an account: prekeys it already
+    /// holds may also be held by the computer that was in use, so they keep
+    /// opening messages already sent to them but are never advertised again.
+    /// Returns how many rows changed.
+    pub fn stop_publishing_all(&self) -> Result<u64, StorageError> {
+        let conn = self.conn.lock();
+        let n = conn.execute(
+            "UPDATE prekeys SET publishable = 0 WHERE publishable = 1",
+            [],
+        )?;
+        Ok(n as u64)
+    }
+
     /// IDs of the `limit` unexpired prekeys that expire last and have a
     /// signed wire record, latest expiry first.
     ///
@@ -311,6 +326,7 @@ impl PrekeyStore {
         let mut stmt = conn.prepare(
             "SELECT prekey_id FROM prekeys \
              WHERE exp > ?1 AND wire_record IS NOT NULL AND wire_record != '' \
+             AND publishable = 1 \
              ORDER BY exp DESC, prekey_id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![i64_secs(now), limit], |row| row.get::<_, i64>(0))?;
@@ -434,6 +450,45 @@ mod tests {
             &newer_signed.iter().copied().collect(),
             "latest expiry first"
         );
+    }
+
+    /// After a take-over every prekey already on this computer, including
+    /// ones copied in by an import, must stop being published while still
+    /// opening messages already sent to it.
+    #[test]
+    fn stop_publishing_all_hides_existing_keeps_them_openable() {
+        let s = store();
+        let pool = s.generate_pool(3, 3600).unwrap();
+        for e in &pool {
+            s.record_wire(e.prekey.prekey_id, "wire").unwrap();
+        }
+        assert_eq!(s.stop_publishing_all().unwrap(), 3);
+        assert!(s.newest_publishable_ids(64).unwrap().is_empty());
+        for e in &pool {
+            assert!(
+                s.get_private_key(e.prekey.prekey_id).unwrap().is_some(),
+                "a decrypt-only prekey must still open messages sent to it",
+            );
+        }
+    }
+
+    #[test]
+    fn new_pool_after_stop_is_publishable() {
+        let s = store();
+        for e in &s.generate_pool(3, 7200).unwrap() {
+            s.record_wire(e.prekey.prekey_id, "wire").unwrap();
+        }
+        s.stop_publishing_all().unwrap();
+        let fresh = s.generate_pool(2, 3600).unwrap();
+        for e in &fresh {
+            s.record_wire(e.prekey.prekey_id, "wire").unwrap();
+        }
+        let mut got = s.newest_publishable_ids(64).unwrap();
+        got.sort_unstable();
+        let mut want: Vec<u32> = fresh.iter().map(|e| e.prekey.prekey_id).collect();
+        want.sort_unstable();
+        // The old keys expire later, so an expiry-only order would pick them.
+        assert_eq!(got, want);
     }
 
     #[test]

@@ -64,6 +64,15 @@ impl DmpClient {
         Ok(())
     }
 
+    /// Start a new activation on this computer: every prekey already held
+    /// stays able to open messages sent to it but is never published again,
+    /// so the next refresh advertises only prekeys made from now on. Call
+    /// after taking over an account that was in use on another computer.
+    /// Returns how many prekeys stopped being publishable.
+    pub fn start_new_activation(&self) -> Result<u64, ClientError> {
+        Ok(self.prekeys.stop_publishing_all()?)
+    }
+
     /// Generate `count` new prekeys, sign each, publish to the prekey RRset,
     /// and persist private halves to the local prekey store.
     ///
@@ -274,6 +283,45 @@ mod tests {
         assert_eq!(
             seen, live,
             "DNS must advertise exactly the prekeys held locally",
+        );
+    }
+
+    /// A take-over starts a new activation: the refresh after it publishes
+    /// only prekeys made after it, even though the old ones expire later and
+    /// are still held to open messages already sent to them.
+    #[tokio::test]
+    async fn refresh_after_new_activation_publishes_only_new_prekeys() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let client = make_client("fay", store.clone()).await;
+        let name = prekey_rrset_name(&client.username, &client.domain);
+        let spk = client.crypto.signing_public_key_bytes();
+
+        client.refresh_prekeys(50, 7200).await.unwrap();
+        let old: HashSet<u32> = client
+            .prekeys
+            .list_live_ids()
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(client.start_new_activation().unwrap(), 50);
+        client.refresh_prekeys(50, 3600).await.unwrap();
+
+        let advertised: HashSet<u32> = store
+            .query_txt_record(&name)
+            .await
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                Prekey::parse_and_verify(r, &spk)
+                    .expect("advertised prekey must verify")
+                    .prekey_id
+            })
+            .collect();
+        assert_eq!(advertised.len(), 50);
+        assert!(
+            advertised.is_disjoint(&old),
+            "a prekey from before the take-over is advertised again",
         );
     }
 
