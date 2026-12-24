@@ -177,25 +177,24 @@ impl DmpClient {
     /// minutes later nothing can open a message sent to them. A prekey used
     /// after this check is taken out by the receive path itself, which
     /// deletes its record after the write has landed. Returns how many were
-    /// found. A delete that fails is logged; the next refresh drops it.
+    /// taken out. A delete that fails is logged and the record still counts
+    /// as advertised; the next refresh drops it.
     async fn take_back_used(
         &self,
         name: &str,
         wires: &[(u32, String)],
     ) -> Result<usize, ClientError> {
-        let still: std::collections::HashSet<u32> = self
-            .prekeys
-            .newest_publishable_ids(MAX_ADVERTISED_PREKEYS)?
-            .into_iter()
-            .collect();
+        // Every live prekey, not just the newest: one pushed out of the
+        // newest by a batch made meanwhile is still held and still opens.
+        let still: std::collections::HashSet<u32> =
+            self.prekeys.list_live_ids()?.into_iter().collect();
         let mut used = 0;
         for (prekey_id, wire) in wires {
             if still.contains(prekey_id) {
                 continue;
             }
-            used += 1;
             match self.writer.delete_txt_record(name, Some(wire)).await {
-                Ok(true) => {}
+                Ok(true) => used += 1,
                 Ok(false) => tracing::warn!(prekey_id, name, "used prekey was published again"),
                 Err(e) => {
                     tracing::warn!(prekey_id, name, error = %e, "used prekey was published again");
@@ -751,6 +750,8 @@ mod tests {
     struct RacingWriter {
         store: Arc<InMemoryDnsStore>,
         before_replace: std::sync::Mutex<Option<RaceHook>>,
+        /// Every delete answers that nothing was deleted.
+        refuse_deletes: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -770,6 +771,12 @@ mod tests {
             name: &str,
             value: Option<&str>,
         ) -> Result<bool, dnsmesh_net::NetError> {
+            if self
+                .refuse_deletes
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(false);
+            }
             self.store.delete_txt_record(name, value).await
         }
         async fn replace_txt_rrset(
@@ -798,6 +805,7 @@ mod tests {
         let writer = Arc::new(RacingWriter {
             store: store.clone(),
             before_replace: std::sync::Mutex::new(None),
+            refuse_deletes: std::sync::atomic::AtomicBool::new(false),
         });
         let cfg = DmpClientConfig {
             username: "rita".to_string(),
@@ -853,5 +861,96 @@ mod tests {
         seen.sort_unstable();
         assert_eq!(seen, live, "DNS must advertise exactly the prekeys held");
         assert_eq!(advertised_count as usize, advertised.len());
+    }
+
+    /// A prekey pushed out of the newest MAX_ADVERTISED_PREKEYS by a batch
+    /// made during the write is still held and can still open messages. It
+    /// was not used, so it is not taken out of DNS.
+    #[tokio::test]
+    async fn a_prekey_only_pushed_out_of_the_newest_is_left_advertised() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let writer = Arc::new(RacingWriter {
+            store: store.clone(),
+            before_replace: std::sync::Mutex::new(None),
+            refuse_deletes: std::sync::atomic::AtomicBool::new(false),
+        });
+        let cfg = DmpClientConfig {
+            username: "nora".to_string(),
+            passphrase: "passphrase-for-nora".to_string(),
+            domain: "mesh.local".to_string(),
+            kdf_salt: Some(salt_bytes("nora")),
+            db_path: None,
+            writer: writer.clone(),
+            reader: store.clone(),
+            rotation_chain_enabled: false,
+        };
+        let client = Arc::new(DmpClient::new(cfg).await.unwrap());
+        let name = prekey_rrset_name(&client.username, &client.domain);
+        let limit = u32::try_from(MAX_ADVERTISED_PREKEYS).unwrap();
+
+        let weak = Arc::downgrade(&client);
+        *writer.before_replace.lock().unwrap() = Some(Box::new(move || {
+            Box::pin(async move {
+                // Another batch, signed to last longer, made while this write
+                // is on its way. It pushes the oldest prekeys of the
+                // snapshot out of the newest MAX_ADVERTISED_PREKEYS.
+                let client = weak.upgrade().unwrap();
+                for entry in client.prekeys.generate_pool(4, 7200).unwrap() {
+                    let wire = entry.prekey.sign(&client.crypto).unwrap();
+                    client
+                        .prekeys
+                        .record_wire(entry.prekey.prekey_id, &wire)
+                        .unwrap();
+                }
+            })
+        }));
+        assert_eq!(client.refresh_prekeys(limit, 3600).await.unwrap(), limit);
+
+        let held = store.query_txt_record(&name).await.unwrap().unwrap();
+        assert_eq!(
+            held.len(),
+            MAX_ADVERTISED_PREKEYS,
+            "every prekey written is still held and unused",
+        );
+    }
+
+    /// When the used prekey cannot be taken out again, the count says how
+    /// many records DNS really holds.
+    #[tokio::test]
+    async fn the_count_includes_a_used_prekey_that_could_not_be_taken_out() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let writer = Arc::new(RacingWriter {
+            store: store.clone(),
+            before_replace: std::sync::Mutex::new(None),
+            refuse_deletes: std::sync::atomic::AtomicBool::new(false),
+        });
+        let cfg = DmpClientConfig {
+            username: "otto".to_string(),
+            passphrase: "passphrase-for-otto".to_string(),
+            domain: "mesh.local".to_string(),
+            kdf_salt: Some(salt_bytes("otto")),
+            db_path: None,
+            writer: writer.clone(),
+            reader: store.clone(),
+            rotation_chain_enabled: false,
+        };
+        let client = Arc::new(DmpClient::new(cfg).await.unwrap());
+        let name = prekey_rrset_name(&client.username, &client.domain);
+        client.refresh_prekeys(4, 3600).await.unwrap();
+        writer
+            .refuse_deletes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let used = client.prekeys.list_live_ids().unwrap()[0];
+        let weak = Arc::downgrade(&client);
+        *writer.before_replace.lock().unwrap() = Some(Box::new(move || {
+            Box::pin(async move {
+                assert!(weak.upgrade().unwrap().prekeys.retire(used).unwrap());
+            })
+        }));
+
+        let count = client.refresh_prekeys(4, 3600).await.unwrap();
+
+        let held = store.query_txt_record(&name).await.unwrap().unwrap();
+        assert_eq!(count as usize, held.len());
     }
 }
