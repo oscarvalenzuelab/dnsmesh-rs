@@ -84,3 +84,17 @@ pub enum NetError {
     #[error("tsig: {0}")]
     Tsig(#[from] crate::tsig::TsigError),
 }
+
+impl NetError {
+    /// True when the server answered an UPDATE with REFUSED: the request was
+    /// understood and authenticated, and declined by policy, such as a TTL
+    /// above the node's cap.
+    #[must_use]
+    pub fn is_refused(&self) -> bool {
+        matches!(
+            self,
+            NetError::UpdateRejected { rcode, .. }
+                if rcode == &hickory_proto::op::ResponseCode::Refused.to_string()
+        )
+    }
+}

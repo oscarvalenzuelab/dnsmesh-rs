@@ -911,7 +911,7 @@ async fn a_damaged_tag_is_never_shown_as_a_private_message() {
         &b"DMPV2:{\"from\":\"ana@mesh.local\",\"g\":\"short\"}\nsecret"[..],
         &b"DMPV2:{\"from\":\"ana@mesh.local\"}\nprivate"[..],
     ] {
-        ana.publish_payload(server.as_ref(), &to, payload, now, now + 600)
+        ana.publish_payload(server.as_ref(), &to, payload, now, now + 600, false)
             .await
             .unwrap();
     }
@@ -1431,7 +1431,16 @@ async fn a_bad_server_in_a_group_does_not_stop_other_mail() {
     .await
     .unwrap();
     eve.create_group("Trap", &["bob", "x"]).unwrap();
-    sync(&eve).await;
+    // The copy for x cannot even look up x's prekeys. That is reported for
+    // x alone, and is not turned into a send with x's long-term key.
+    let failed: Vec<_> = eve
+        .sync_groups(&[])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.address)
+        .collect();
+    assert_eq!(failed, [format!("x@{label}.{label}.{label}.{label}")]);
     check(&bob).await;
     assert_eq!(only_group(&bob).state, GroupState::Joined);
     ana.send_message("bob", b"hello").await.unwrap();

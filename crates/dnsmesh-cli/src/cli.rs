@@ -465,6 +465,11 @@ pub struct SendArgs {
     #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TTL_SECONDS)]
     pub ttl: u64,
 
+    /// Send even if the recipient has no fresh prekeys. The message is then
+    /// encrypted to their long-term key and has no forward secrecy.
+    #[arg(long)]
+    pub allow_long_term_key: bool,
+
     /// Also publish a claim record at this provider zone so a
     /// recipient polling the zone can discover the message without
     /// walking the sender's home zone. Repeatable. Best-effort —

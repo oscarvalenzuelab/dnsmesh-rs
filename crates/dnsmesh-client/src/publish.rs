@@ -9,7 +9,7 @@
 use dnsmesh_core::identity::{identity_domain, make_record};
 use dnsmesh_core::prekeys::prekey_rrset_name;
 
-use crate::addressing::DEFAULT_PREKEY_TTL_SECONDS;
+use crate::addressing::{DEFAULT_PREKEY_TTL_SECONDS, OLD_NODE_PREKEY_TTL_SECONDS};
 use crate::client::DmpClient;
 use crate::error::ClientError;
 
@@ -94,14 +94,38 @@ impl DmpClient {
             ttl_seconds
         };
         self.prekeys.cleanup_expired()?;
+        match self.publish_new_prekeys(count, ttl).await {
+            // A node from before prekeys could last a week caps every
+            // record at a day and refuses the rest. Publish for a day there
+            // rather than leave the identity with no prekeys at all. Nothing
+            // signed to last longer than that is advertised, from this batch
+            // or from an earlier one whose write got no answer: a prekey that
+            // says it lasts a week but leaves DNS after a day looks healthy to
+            // whatever decides when to refresh, right until it is gone.
+            Err(e) if is_refused(&e) && ttl > OLD_NODE_PREKEY_TTL_SECONDS => {
+                tracing::info!("node refused a {ttl}s prekey lifetime; publishing for a day");
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                // A minute of slack for the batch about to be made.
+                self.prekeys.stop_publishing_expiring_after(
+                    now.saturating_add(OLD_NODE_PREKEY_TTL_SECONDS + 60),
+                )?;
+                self.publish_new_prekeys(count, OLD_NODE_PREKEY_TTL_SECONDS)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    /// Make `count` prekeys lasting `ttl` seconds and advertise them.
+    async fn publish_new_prekeys(&self, count: u32, ttl: u64) -> Result<u32, ClientError> {
         // u32 wide enough for u32::MAX prekeys on the wire; cap at usize for the
         // local pool generator.
         let count = (count as usize).min(MAX_ADVERTISED_PREKEYS);
         let pool = self.prekeys.generate_pool(count, ttl)?;
         let name = prekey_rrset_name(&self.username, &self.domain);
-        // ttl_seconds in seconds; convert to u32 with saturation. 24h fits in u32
-        // trivially; senders publishing a >136-year TTL get clamped, which is the
-        // safest behaviour we can offer here.
+        // Saturate rather than wrap a lifetime too long for a u32.
         let ttl_u32 = u32::try_from(ttl).unwrap_or(u32::MAX);
 
         // Sign and store first, publish second. A prekey advertised without
@@ -133,11 +157,11 @@ impl DmpClient {
             }
         }
         let published = u32::try_from(wires.len()).unwrap_or(u32::MAX);
-        if !self
+        let replaced = self
             .writer
             .replace_txt_rrset(&name, &wires, ttl_u32)
-            .await?
-        {
+            .await?;
+        if !replaced {
             return Err(ClientError::PublishFailed {
                 kind: "prekeys",
                 name,
@@ -145,6 +169,11 @@ impl DmpClient {
         }
         Ok(published)
     }
+}
+
+/// Whether `e` is a node refusing the write.
+fn is_refused(e: &ClientError) -> bool {
+    matches!(e, ClientError::Net(n) if n.is_refused())
 }
 
 #[cfg(test)]
@@ -180,6 +209,166 @@ mod tests {
             rotation_chain_enabled: false,
         };
         DmpClient::new(cfg).await.unwrap()
+    }
+
+    /// Keeps what the store holds, notes the TTL of every replace, and
+    /// refuses a replace longer than `cap`, as a node from before prekeys
+    /// could last a week does.
+    struct CappedWriter {
+        store: Arc<InMemoryDnsStore>,
+        cap: u32,
+        ttls: std::sync::Mutex<Vec<u32>>,
+        /// The next write fails as if the node never answered.
+        drop_next: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl DnsRecordWriter for CappedWriter {
+        async fn publish_txt_record(
+            &self,
+            name: &str,
+            value: &str,
+            ttl_seconds: u32,
+        ) -> Result<bool, dnsmesh_net::NetError> {
+            self.store
+                .publish_txt_record(name, value, ttl_seconds)
+                .await
+        }
+        async fn delete_txt_record(
+            &self,
+            name: &str,
+            value: Option<&str>,
+        ) -> Result<bool, dnsmesh_net::NetError> {
+            self.store.delete_txt_record(name, value).await
+        }
+        async fn replace_txt_rrset(
+            &self,
+            name: &str,
+            values: &[String],
+            ttl_seconds: u32,
+        ) -> Result<bool, dnsmesh_net::NetError> {
+            self.ttls.lock().unwrap().push(ttl_seconds);
+            if self
+                .drop_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(dnsmesh_net::NetError::Transport("timed out".to_string()));
+            }
+            if ttl_seconds > self.cap {
+                return Err(dnsmesh_net::NetError::UpdateRejected {
+                    name: name.to_string(),
+                    server: "node:53".to_string(),
+                    rcode: "Query Refused".to_string(),
+                });
+            }
+            self.store
+                .replace_txt_rrset(name, values, ttl_seconds)
+                .await
+        }
+    }
+
+    async fn client_behind(name: &str, cap: u32) -> (DmpClient, Arc<CappedWriter>) {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let writer = Arc::new(CappedWriter {
+            store: store.clone(),
+            cap,
+            ttls: std::sync::Mutex::new(Vec::new()),
+            drop_next: std::sync::atomic::AtomicBool::new(false),
+        });
+        let cfg = DmpClientConfig {
+            username: name.to_string(),
+            passphrase: format!("passphrase-for-{name}"),
+            domain: "mesh.local".to_string(),
+            kdf_salt: Some(salt_bytes(name)),
+            db_path: None,
+            writer: writer.clone(),
+            reader: store,
+            rotation_chain_enabled: false,
+        };
+        (DmpClient::new(cfg).await.unwrap(), writer)
+    }
+
+    const WEEK: u32 = 7 * 86_400;
+
+    /// A recipient who has not opened the app for a day must still have a
+    /// prekey, or senders have only the long-term key left.
+    #[tokio::test]
+    async fn prekeys_last_a_week_by_default() {
+        let (client, writer) = client_behind("wes", WEEK).await;
+        assert_eq!(client.refresh_prekeys(4, 0).await.unwrap(), 4);
+        assert_eq!(*writer.ttls.lock().unwrap(), [WEEK]);
+    }
+
+    /// A node that still caps every record at a day refuses the week. The
+    /// refresh then publishes for a day, as before, instead of leaving the
+    /// identity with no prekeys.
+    #[tokio::test]
+    async fn a_node_that_refuses_a_week_gets_a_day() {
+        let (client, writer) = client_behind("olga", 86_400).await;
+        assert_eq!(client.refresh_prekeys(4, 0).await.unwrap(), 4);
+        assert_eq!(*writer.ttls.lock().unwrap(), [WEEK, 86_400]);
+        let name = prekey_rrset_name(&client.username, &client.domain);
+        let held = client
+            .reader
+            .query_txt_record(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.len(), 4);
+        // The signed expiry has to match too. A prekey that says it lasts a
+        // week but leaves DNS after a day looks healthy to anything checking
+        // when to refresh, right until it is gone.
+        assert_signed_for_a_day(&client, &held);
+    }
+
+    /// Every prekey in `held` is signed to expire about a day from now.
+    fn assert_signed_for_a_day(client: &DmpClient, held: &[String]) {
+        let spk = client.crypto.signing_public_key_bytes();
+        let day_on = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 86_400;
+        for wire in held {
+            let pk = Prekey::parse_and_verify(wire, &spk).expect("prekey verifies");
+            assert!(
+                pk.exp + 60 >= day_on && pk.exp <= day_on + 60,
+                "signed to expire {}s from a day on",
+                i128::from(pk.exp) - i128::from(day_on)
+            );
+        }
+    }
+
+    /// A week-long batch whose write got no answer is not advertised later
+    /// either, when the node turns out to refuse a week.
+    #[tokio::test]
+    async fn a_batch_that_got_no_answer_does_not_come_back_on_an_old_node() {
+        let (client, writer) = client_behind("tess", 86_400).await;
+        writer
+            .drop_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(client.refresh_prekeys(4, 0).await.is_err());
+
+        assert_eq!(client.refresh_prekeys(4, 0).await.unwrap(), 4);
+
+        let name = prekey_rrset_name(&client.username, &client.domain);
+        let held = client
+            .reader
+            .query_txt_record(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.len(), 4);
+        assert_signed_for_a_day(&client, &held);
+    }
+
+    /// Only a refusal of the longer lifetime is retried. A day that is
+    /// refused is a real failure and is reported.
+    #[tokio::test]
+    async fn a_refused_day_is_not_retried() {
+        let (client, writer) = client_behind("ray", 3_600).await;
+        assert!(client.refresh_prekeys(4, 86_400).await.is_err());
+        assert_eq!(*writer.ttls.lock().unwrap(), [86_400]);
     }
 
     #[tokio::test]

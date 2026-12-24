@@ -313,6 +313,17 @@ impl PrekeyStore {
         Ok(n as u64)
     }
 
+    /// Stop publishing every prekey that expires after `cutoff` (unix
+    /// seconds), without deleting any. Returns how many rows changed.
+    pub fn stop_publishing_expiring_after(&self, cutoff: u64) -> Result<u64, StorageError> {
+        let conn = self.conn.lock();
+        let n = conn.execute(
+            "UPDATE prekeys SET publishable = 0 WHERE publishable = 1 AND exp > ?1",
+            params![i64_secs(cutoff)],
+        )?;
+        Ok(n as u64)
+    }
+
     /// IDs of the `limit` unexpired prekeys that expire last and have a
     /// signed wire record, latest expiry first.
     ///

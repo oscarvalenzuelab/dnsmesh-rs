@@ -98,8 +98,14 @@ pub const MAX_MESSAGE_TTL_SECONDS: u64 = 85_800;
 // with it arrives.
 const _: () = assert!(MAX_MESSAGE_TTL_SECONDS < dnsmesh_storage::PREKEY_GRACE_SECONDS);
 
-/// Default prekey-pool TTL in seconds, matching Python `refresh_prekeys` (24h).
-pub const DEFAULT_PREKEY_TTL_SECONDS: u64 = 86_400;
+/// Default prekey-pool TTL in seconds: a week. A recipient who has not
+/// opened the app for a few days still has a prekey for senders to use, so
+/// their messages keep forward secrecy.
+pub const DEFAULT_PREKEY_TTL_SECONDS: u64 = 7 * 86_400;
+
+/// The longest record a node from before week-long prekeys accepts. A
+/// refresh refused at a longer lifetime is retried with this one.
+pub const OLD_NODE_PREKEY_TTL_SECONDS: u64 = 86_400;
 
 /// Pick a slot index from `msg_id`, matching Python's
 /// `int.from_bytes(msg_id[:4], "big") % SLOT_COUNT`.

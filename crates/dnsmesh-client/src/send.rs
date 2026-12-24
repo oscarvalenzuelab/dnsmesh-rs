@@ -17,6 +17,13 @@ use dnsmesh_net::DnsRecordWriter;
 use rand_core::{OsRng, RngCore};
 
 use crate::addressing::{chunk_domain, msg_key, slot_domain, slot_for_msg_id};
+
+/// A message that was encrypted and published.
+pub(crate) struct Sealed {
+    pub(crate) msg_id: [u8; 16],
+    /// False when it went to the recipient's long-term key.
+    pub(crate) forward_secret: bool,
+}
 use crate::claim::SendOptions;
 use crate::client::DmpClient;
 use crate::contacts::Contact;
@@ -126,10 +133,16 @@ impl DmpClient {
     /// the pool DNS fetch fails.  The caller falls back to the recipient's
     /// long-term X25519 key in the `None` case (no forward secrecy for that
     /// message).  Mirrors Python `_pick_recipient_prekey`.
-    async fn pick_recipient_prekey(&self, contact: &Contact) -> Option<(u32, [u8; 32])> {
+    ///
+    /// A lookup that fails is an error, not an empty pool: "could not look"
+    /// must not become "has none" and send with the long-term key.
+    async fn pick_recipient_prekey(
+        &self,
+        contact: &Contact,
+    ) -> Result<Option<(u32, [u8; 32])>, ClientError> {
         let name = prekey_rrset_name(&contact.username, &contact.domain);
-        let Ok(Some(records)) = self.reader.query_txt_record(&name).await else {
-            return None;
+        let Some(records) = self.reader.query_txt_record(&name).await? else {
+            return Ok(None);
         };
         let mut verified: Vec<Prekey> = Vec::with_capacity(records.len());
         for txt in &records {
@@ -142,13 +155,13 @@ impl DmpClient {
             verified.push(pk);
         }
         if verified.is_empty() {
-            return None;
+            return Ok(None);
         }
         // Random pick out of the verified pool. OsRng is overkill for a load-
         // spreading choice but it sidesteps any predictability concern.
         let idx = (OsRng.next_u32() as usize) % verified.len();
         let chosen = verified.swap_remove(idx);
-        Some((chosen.prekey_id, chosen.public_key))
+        Ok(Some((chosen.prekey_id, chosen.public_key)))
     }
 
     /// Send an end-to-end-encrypted message to a pinned contact.
@@ -178,14 +191,23 @@ impl DmpClient {
         plaintext: &[u8],
         now: u64,
         exp: u64,
-    ) -> Result<[u8; 16], ClientError> {
+        allow_long_term_key: bool,
+    ) -> Result<Sealed, ClientError> {
         let payload = self.maybe_wrap_envelope(contact, plaintext).await;
-        self.publish_payload(self.writer.as_ref(), contact, &payload, now, exp)
-            .await
+        self.publish_payload(
+            self.writer.as_ref(),
+            contact,
+            &payload,
+            now,
+            exp,
+            allow_long_term_key,
+        )
+        .await
     }
 
     /// Encrypt `payload`, which already has its header, and publish it
-    /// through `writer`.
+    /// through `writer`. A recipient with no fresh prekey is refused unless
+    /// `allow_long_term_key`, and nothing is published.
     pub(crate) async fn publish_payload(
         &self,
         writer: &dyn DnsRecordWriter,
@@ -193,16 +215,25 @@ impl DmpClient {
         payload: &[u8],
         now: u64,
         exp: u64,
-    ) -> Result<[u8; 16], ClientError> {
+        allow_long_term_key: bool,
+    ) -> Result<Sealed, ClientError> {
         let recipient_id = derive_user_id(&contact.x25519_pk);
         let mut msg_id = [0u8; 16];
         OsRng.fill_bytes(&mut msg_id);
         let ttl_u32 = u32::try_from(exp.saturating_sub(now)).unwrap_or(u32::MAX);
 
         // Pick a prekey if the recipient has a live pool published.
-        let (prekey_id, recipient_pubkey) = match self.pick_recipient_prekey(contact).await {
+        let address = format!("{}@{}", contact.username, contact.domain);
+        let (prekey_id, recipient_pubkey) = match self.pick_recipient_prekey(contact).await? {
             Some((pid, pk)) => (pid, pk),
-            None => (NO_PREKEY, contact.x25519_pk),
+            None if allow_long_term_key => {
+                tracing::warn!(
+                    recipient = %address,
+                    "no fresh prekey; sending with the long-term key, without forward secrecy"
+                );
+                (NO_PREKEY, contact.x25519_pk)
+            }
+            None => return Err(ClientError::NoFreshPrekey { address }),
         };
 
         // Encrypt with header-bound AAD. The AAD is a `DMPHeader` block with
@@ -285,7 +316,10 @@ impl DmpClient {
             });
         }
 
-        Ok(msg_id)
+        Ok(Sealed {
+            msg_id,
+            forward_secret: prekey_id != NO_PREKEY,
+        })
     }
 }
 
