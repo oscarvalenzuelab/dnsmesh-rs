@@ -454,6 +454,33 @@ mod tests {
     /// refuses it, and the record stays for the computer in use to manage.
     #[tokio::test]
     async fn opening_a_message_when_not_in_use_retires_locally_only() {
+        let (store, name, before) = open_one_message(false).await;
+        assert_eq!(
+            store.query_txt_record(&name).await.unwrap().unwrap(),
+            before,
+            "a computer not in use deleted a record on the node"
+        );
+    }
+
+    /// The control for the test above: the same receive on the computer in
+    /// use does unpublish the prekey, so the test above sees the gate at
+    /// work and not a receive that never tries to delete.
+    #[tokio::test]
+    async fn opening_a_message_in_use_unpublishes_the_prekey() {
+        let (store, name, _) = open_one_message(true).await;
+        let after = store.query_txt_record(&name).await.unwrap();
+        assert!(
+            after.as_ref().is_none_or(Vec::is_empty),
+            "the used prekey is still advertised: {after:?}"
+        );
+    }
+
+    /// One computer sends itself one message on a prekey, then opens it
+    /// with the write gate set to `in_use_when_opening`. Returns the store,
+    /// the prekey name and the RRset before opening.
+    async fn open_one_message(
+        in_use_when_opening: bool,
+    ) -> (Arc<InMemoryDnsStore>, String, Vec<String>) {
         use dnsmesh_net::GatedWriter;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -481,7 +508,7 @@ mod tests {
         let before = store.query_txt_record(&name).await.unwrap().unwrap();
         assert_eq!(before.len(), 1);
 
-        in_use.store(false, Ordering::SeqCst);
+        in_use.store(in_use_when_opening, Ordering::SeqCst);
         let got = gus.receive_messages().await.unwrap();
         assert_eq!(got.len(), 1, "the message must still be delivered");
         assert_eq!(
@@ -489,10 +516,6 @@ mod tests {
             0,
             "the private half must still be retired locally"
         );
-        assert_eq!(
-            store.query_txt_record(&name).await.unwrap().unwrap(),
-            before,
-            "a computer not in use deleted a record on the node"
-        );
+        (store, name, before)
     }
 }
