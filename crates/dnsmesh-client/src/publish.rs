@@ -94,14 +94,44 @@ impl DmpClient {
             ttl_seconds
         };
         self.prekeys.cleanup_expired()?;
+        match self.publish_new_prekeys(count, ttl).await {
+            // A node from before prekeys could last a week caps every
+            // record at a day and refuses the rest. Publish for a day there
+            // rather than leave the identity with no prekeys at all. The
+            // week-long ones were never advertised, so they are not published
+            // again, and the new ones are signed for a day: a prekey that
+            // says it lasts a week but leaves DNS after one looks healthy to
+            // whatever decides when to refresh, right until it is gone.
+            Err((e, made)) if is_refused(&e) && ttl > OLD_NODE_PREKEY_TTL_SECONDS => {
+                tracing::info!("node refused a {ttl}s prekey lifetime; publishing for a day");
+                self.prekeys.stop_publishing(&made)?;
+                self.publish_new_prekeys(count, OLD_NODE_PREKEY_TTL_SECONDS)
+                    .await
+                    .map_err(|(e, _)| e)
+            }
+            other => other.map_err(|(e, _)| e),
+        }
+    }
+
+    /// Make `count` prekeys lasting `ttl` seconds and advertise them. On
+    /// failure, also returns the ids it made, so a caller can stop them
+    /// being published.
+    async fn publish_new_prekeys(
+        &self,
+        count: u32,
+        ttl: u64,
+    ) -> Result<u32, (ClientError, Vec<u32>)> {
         // u32 wide enough for u32::MAX prekeys on the wire; cap at usize for the
         // local pool generator.
         let count = (count as usize).min(MAX_ADVERTISED_PREKEYS);
-        let pool = self.prekeys.generate_pool(count, ttl)?;
+        let pool = self
+            .prekeys
+            .generate_pool(count, ttl)
+            .map_err(|e| (e.into(), Vec::new()))?;
+        let made: Vec<u32> = pool.iter().map(|e| e.prekey.prekey_id).collect();
+        let fail = |e: ClientError| (e, made.clone());
         let name = prekey_rrset_name(&self.username, &self.domain);
-        // ttl_seconds in seconds; convert to u32 with saturation. 24h fits in u32
-        // trivially; senders publishing a >136-year TTL get clamped, which is the
-        // safest behaviour we can offer here.
+        // Saturate rather than wrap a lifetime too long for a u32.
         let ttl_u32 = u32::try_from(ttl).unwrap_or(u32::MAX);
 
         // Sign and store first, publish second. A prekey advertised without
@@ -110,8 +140,13 @@ impl DmpClient {
         // wire before the write risks only the harmless direction — a private
         // key nobody uses.
         for entry in pool {
-            let wire = entry.prekey.sign(&self.crypto)?;
-            self.prekeys.record_wire(entry.prekey.prekey_id, &wire)?;
+            let wire = entry
+                .prekey
+                .sign(&self.crypto)
+                .map_err(|e| fail(e.into()))?;
+            self.prekeys
+                .record_wire(entry.prekey.prekey_id, &wire)
+                .map_err(|e| fail(e.into()))?;
         }
 
         // Then make DNS say exactly what is held locally. Appending each new
@@ -125,38 +160,37 @@ impl DmpClient {
         // fresh advertised at all.
         let advertised = self
             .prekeys
-            .newest_publishable_ids(MAX_ADVERTISED_PREKEYS)?;
+            .newest_publishable_ids(MAX_ADVERTISED_PREKEYS)
+            .map_err(|e| fail(e.into()))?;
         let mut wires: Vec<String> = Vec::with_capacity(advertised.len());
         for prekey_id in advertised {
-            if let Some(wire) = self.prekeys.get_wire(prekey_id)? {
+            if let Some(wire) = self
+                .prekeys
+                .get_wire(prekey_id)
+                .map_err(|e| fail(e.into()))?
+            {
                 wires.push(wire);
             }
         }
         let published = u32::try_from(wires.len()).unwrap_or(u32::MAX);
-        let replaced = match self.writer.replace_txt_rrset(&name, &wires, ttl_u32).await {
-            // A node from before prekeys could last a week caps every
-            // record at a day and refuses the rest. Publish for a day there
-            // rather than leave the identity with no prekeys at all.
-            Err(e) if e.is_refused() && ttl > OLD_NODE_PREKEY_TTL_SECONDS => {
-                tracing::info!(%name, "node refused a {ttl}s prekey lifetime; publishing for a day");
-                self.writer
-                    .replace_txt_rrset(
-                        &name,
-                        &wires,
-                        u32::try_from(OLD_NODE_PREKEY_TTL_SECONDS).unwrap_or(u32::MAX),
-                    )
-                    .await?
-            }
-            other => other?,
-        };
+        let replaced = self
+            .writer
+            .replace_txt_rrset(&name, &wires, ttl_u32)
+            .await
+            .map_err(|e| fail(e.into()))?;
         if !replaced {
-            return Err(ClientError::PublishFailed {
+            return Err(fail(ClientError::PublishFailed {
                 kind: "prekeys",
                 name,
-            });
+            }));
         }
         Ok(published)
     }
+}
+
+/// Whether `e` is a node refusing the write.
+fn is_refused(e: &ClientError) -> bool {
+    matches!(e, ClientError::Net(n) if n.is_refused())
 }
 
 #[cfg(test)]
@@ -289,6 +323,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(held.len(), 4);
+        // The signed expiry has to match too. A prekey that says it lasts a
+        // week but leaves DNS after a day looks healthy to anything checking
+        // when to refresh, right until it is gone.
+        let spk = client.crypto.signing_public_key_bytes();
+        let latest = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 86_400
+            + 60;
+        for wire in &held {
+            let pk = Prekey::parse_and_verify(wire, &spk).expect("prekey verifies");
+            assert!(
+                pk.exp <= latest,
+                "signed for {}s past a day",
+                pk.exp - latest
+            );
+        }
     }
 
     /// Only a refusal of the longer lifetime is retried. A day that is

@@ -313,6 +313,20 @@ impl PrekeyStore {
         Ok(n as u64)
     }
 
+    /// Stop publishing the prekeys in `ids`, without deleting any. Returns
+    /// how many rows changed.
+    pub fn stop_publishing(&self, ids: &[u32]) -> Result<u64, StorageError> {
+        let conn = self.conn.lock();
+        let mut n = 0;
+        for id in ids {
+            n += conn.execute(
+                "UPDATE prekeys SET publishable = 0 WHERE prekey_id = ?1 AND publishable = 1",
+                params![id],
+            )?;
+        }
+        Ok(n as u64)
+    }
+
     /// IDs of the `limit` unexpired prekeys that expire last and have a
     /// signed wire record, latest expiry first.
     ///
