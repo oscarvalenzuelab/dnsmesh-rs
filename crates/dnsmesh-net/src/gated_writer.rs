@@ -177,28 +177,40 @@ mod tests {
     #[tokio::test]
     async fn other_failures_leave_the_flag() {
         let (fake, w) = gated(true);
-        {
-            let mut a = fake.answers.lock();
-            a.push_back(Err(NetError::UpdateNoResponse {
+        let answers = || {
+            let mut v = vec![NetError::UpdateNoResponse {
                 name: "n".into(),
                 server: "s".into(),
                 tried: "UDP: no response".into(),
-            }));
+            }];
             for rcode in ["SERVFAIL", "REFUSED", "BADTIME"] {
-                a.push_back(Err(NetError::UpdateRejected {
+                v.push(NetError::UpdateRejected {
                     name: "n".into(),
                     server: "s".into(),
                     rcode: rcode.into(),
-                }));
+                });
             }
-        }
-        for _ in 0..4 {
-            assert!(w.publish_txt_record("n", "v", 60).await.is_err());
+            v
+        };
+        fake.answers.lock().extend(answers().into_iter().map(Err));
+        for want in answers() {
+            let got = w.publish_txt_record("n", "v", 60).await.unwrap_err();
+            assert_eq!(
+                got.to_string(),
+                want.to_string(),
+                "the inner answer reaches the caller"
+            );
             assert!(
                 w.in_use_flag().load(Ordering::SeqCst),
                 "a failure that is not a login refusal changed the state"
             );
         }
+        assert_eq!(
+            fake.calls.lock().len(),
+            4,
+            "every write reached the inner writer"
+        );
+        assert!(fake.answers.lock().is_empty());
     }
 
     #[tokio::test]

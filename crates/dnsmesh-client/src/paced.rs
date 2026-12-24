@@ -138,7 +138,8 @@ mod tests {
         }
     }
 
-    /// Answers every write with `err` and counts the calls.
+    /// Answers every publish with `err` and counts the calls. Deletes are
+    /// not used by the test and always succeed.
     struct Refuses {
         err: fn() -> NetError,
         calls: Mutex<u32>,
@@ -177,8 +178,8 @@ mod tests {
             let got = writer.publish_txt_record("n", "v", 60).await.unwrap_err();
             assert_eq!(*node.calls.lock(), 1, "retried {got:?}");
             assert_eq!(
-                std::mem::discriminant(&got),
-                std::mem::discriminant(&err()),
+                got.to_string(),
+                err().to_string(),
                 "the original answer must reach the caller"
             );
         }

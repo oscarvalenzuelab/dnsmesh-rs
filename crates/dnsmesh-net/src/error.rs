@@ -41,10 +41,14 @@ pub enum NetError {
     /// verified with this computer's login (TSIG) key: an unsigned BADKEY or
     /// BADSIG, or a reply the library cannot read for that reason. The node
     /// keeps one working key per account and a new registration replaces it,
-    /// so this means another computer took over the account, or every
-    /// computer was signed out. A reply that verifies (even NOTAUTH or
-    /// BADTIME) proves the key still works and is [`NetError::UpdateRejected`].
-    #[error("{server} refused the login key for {name}: {detail}")]
+    /// so the likely cause is another computer taking over the account, or
+    /// every computer being signed out; a reply garbled on the way looks the
+    /// same. A reply that verifies (even NOTAUTH or BADTIME) proves the key
+    /// still works and is [`NetError::UpdateRejected`].
+    #[error(
+        "{server} answered the update for {name} with a reply this computer's login key \
+         cannot verify ({detail}); another computer may be using the account"
+    )]
     UpdateUnauthorized {
         name: String,
         server: String,
