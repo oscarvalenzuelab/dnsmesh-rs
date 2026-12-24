@@ -44,6 +44,19 @@ pub enum ClientError {
         name: String,
     },
 
+    /// The recipient has no fresh prekey published, so the only key left to
+    /// encrypt to is their long-term one and the message would have no
+    /// forward secrecy. Nothing was sent. Send it again with
+    /// [`crate::SendOptions::allow_long_term_key`] to accept that.
+    #[error(
+        "{address} has no fresh prekeys, so a message now would have no forward secrecy; \
+         nothing was sent"
+    )]
+    NoFreshPrekey {
+        /// The recipient's `user@host`.
+        address: String,
+    },
+
     /// `send_message` was given a username or address that is not in the
     /// local contact store.
     #[error("contact {username:?} is not pinned")]

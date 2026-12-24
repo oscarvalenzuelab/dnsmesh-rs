@@ -1714,6 +1714,7 @@ async fn slot_walks_survive_lookups_finishing_out_of_order() {
     .unwrap();
     alice.publish_identity(false).await.unwrap();
     bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(4, 0).await.unwrap();
     let contact = alice.fetch_identity("bob-oo@bob.zone").await.unwrap();
     alice.add_contact(contact).await.unwrap();
     let contact = bob.fetch_identity("alice-oo@alice.zone").await.unwrap();
@@ -1760,6 +1761,7 @@ async fn same_username_in_two_zones_reaches_the_right_person() {
     .unwrap();
     for c in [&sender, &ana_a, &ana_b] {
         c.publish_identity(false).await.unwrap();
+        c.refresh_prekeys(4, 0).await.unwrap();
     }
     for address in ["ana@a.zone", "ana@b.zone"] {
         let contact = sender.fetch_identity(address).await.unwrap();
@@ -1854,6 +1856,7 @@ async fn legacy_contact_without_a_zone_is_tied_to_the_zone_it_meant() {
     };
     let bob = make_client_in_zone("bob", "home.zone", store.clone()).await;
     bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(4, 0).await.unwrap();
 
     let sam = open_sam_in("home.zone").await.unwrap();
     let pinned = sam.fetch_identity("bob@home.zone").await.unwrap();
@@ -1918,6 +1921,7 @@ async fn message_lifetime_reaches_the_manifest_and_the_claim() {
     let alice = make_client("alice-life", store.clone()).await;
     let bob = make_client("bob-life", store.clone()).await;
     bob.publish_identity(false).await.unwrap();
+    bob.refresh_prekeys(4, 0).await.unwrap();
     let contact = alice.fetch_identity("bob-life@mesh.local").await.unwrap();
     let bob_id = derive_user_id(&contact.x25519_pk);
     alice.add_contact(contact).await.unwrap();
@@ -1950,6 +1954,7 @@ async fn message_lifetime_reaches_the_manifest_and_the_claim() {
             let options = SendOptions {
                 ttl_seconds,
                 claim_via: &["provider.zone"],
+                ..SendOptions::default()
             };
             alice.send("bob-life@mesh.local", b"x", &options).await
         }
@@ -2084,8 +2089,12 @@ async fn message_for_a_lost_prekey_costs_no_chunk_lookups() {
     let contact = alice.fetch_identity("bob-lost@mesh.local").await.unwrap();
     store.clear();
     alice.add_contact(contact).await.unwrap();
+    let send_anyway = dnsmesh_client::SendOptions {
+        allow_long_term_key: true,
+        ..dnsmesh_client::SendOptions::default()
+    };
     alice
-        .send_message("bob-lost@mesh.local", b"y")
+        .send("bob-lost@mesh.local", b"y", &send_anyway)
         .await
         .unwrap();
     assert_eq!(reinstalled.receive_messages().await.unwrap().len(), 1);

@@ -69,6 +69,10 @@ pub struct ClaimFailure {
 pub struct ClaimSend {
     pub msg_id: [u8; 16],
     pub claim_failures: Vec<ClaimFailure>,
+    /// False when the message was encrypted to the recipient's long-term
+    /// key because they had no fresh prekey, which only happens when the
+    /// caller set [`SendOptions::allow_long_term_key`].
+    pub forward_secret: bool,
 }
 
 /// How to send one message. See [`DmpClient::send`].
@@ -79,6 +83,11 @@ pub struct SendOptions<'a> {
     pub ttl_seconds: u64,
     /// Provider zones that should also carry a claim for it.
     pub claim_via: &'a [&'a str],
+    /// Send even when the recipient has no fresh prekey, encrypting to
+    /// their long-term key. The message then has no forward secrecy. Off by
+    /// default, so such a send fails with [`ClientError::NoFreshPrekey`] and
+    /// the caller can ask the user first.
+    pub allow_long_term_key: bool,
 }
 
 impl Default for SendOptions<'_> {
@@ -86,6 +95,7 @@ impl Default for SendOptions<'_> {
         Self {
             ttl_seconds: DEFAULT_TTL_SECONDS,
             claim_via: &[],
+            allow_long_term_key: false,
         }
     }
 }
@@ -225,7 +235,10 @@ impl DmpClient {
         // Resolved once, so the message and its claims cannot end up
         // addressed to different people.
         let contact = self.resolve_contact(recipient)?;
-        let msg_id = self.publish_message(&contact, plaintext, now, exp).await?;
+        let sealed = self
+            .publish_message(&contact, plaintext, now, exp, options.allow_long_term_key)
+            .await?;
+        let msg_id = sealed.msg_id;
         let claim_failures = self
             .publish_claims(
                 self.writer.as_ref(),
@@ -238,6 +251,7 @@ impl DmpClient {
         Ok(ClaimSend {
             msg_id,
             claim_failures,
+            forward_secret: sealed.forward_secret,
         })
     }
 

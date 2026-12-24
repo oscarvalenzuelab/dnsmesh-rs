@@ -255,6 +255,14 @@ pub enum FfiError {
         /// The username the caller asked for.
         username: String,
     },
+    /// `send_message` refused: the recipient has no fresh prekeys, so the
+    /// message would have no forward secrecy. Nothing was sent. Ask the
+    /// user, then call `send_message_without_forward_secrecy` if they agree.
+    #[error("{address} has no fresh prekeys; nothing was sent")]
+    NoFreshPrekey {
+        /// The recipient's `user@host`.
+        address: String,
+    },
     /// `send_message` could not publish a chunk or manifest because
     /// the writer rejected the request (TSIG, NXDOMAIN, etc.).
     #[error("could not publish DNS record: {message}")]
@@ -305,6 +313,7 @@ impl From<dnsmesh_client::ClientError> for FfiError {
                 message: format!("invalid address {address:?}: must be in the form user@host"),
             },
             CE::ContactNotFound { username } => Self::ContactNotFound { username },
+            CE::NoFreshPrekey { address } => Self::NoFreshPrekey { address },
             CE::PublishFailed { kind, name } => Self::PublishFailed {
                 message: format!("publish failed for {kind} at {name}"),
             },
@@ -609,6 +618,29 @@ impl DmpClient {
                 .send_message(&recipient_username, &plaintext),
         )??;
         Ok(id.to_vec())
+    }
+
+    /// [`Self::send_message`] for a recipient with no fresh prekeys: the
+    /// message goes to their long-term key and has no forward secrecy. Call
+    /// it only after the user agreed to that.
+    pub fn send_message_without_forward_secrecy(
+        &self,
+        recipient_username: String,
+        plaintext: Vec<u8>,
+    ) -> Result<Vec<u8>, FfiError> {
+        if !self.inner.publish_configured {
+            return Err(FfiError::PublishNotConfigured);
+        }
+        let options = dnsmesh_client::SendOptions {
+            allow_long_term_key: true,
+            ..dnsmesh_client::SendOptions::default()
+        };
+        let sent = self.inner.block_on(self.inner.client.send(
+            &recipient_username,
+            &plaintext,
+            &options,
+        ))??;
+        Ok(sent.msg_id.to_vec())
     }
 
     /// Pull every reassembled, signature-verified message addressed

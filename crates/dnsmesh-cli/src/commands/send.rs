@@ -65,6 +65,7 @@ pub async fn run(
     let options = SendOptions {
         ttl_seconds: args.ttl,
         claim_via: &claim_via,
+        allow_long_term_key: args.allow_long_term_key,
     };
     let send_result = client.send(&recipient_addr, &body, &options).await;
     // Replying to a sender you accepted (but didn't trust) lands here.
@@ -86,6 +87,9 @@ pub async fn run(
                  to resolve and pin them via DNS, then retry."
             );
         }
+    }
+    if let Err(ClientError::NoFreshPrekey { .. }) = send_result {
+        eprintln!("note: to send it anyway, without forward secrecy, add --allow-long-term-key");
     }
     let sent = if args.claim_via.is_empty() {
         send_result.with_context(|| format!("sending to {recipient_addr}"))?

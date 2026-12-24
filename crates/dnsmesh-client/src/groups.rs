@@ -1328,9 +1328,12 @@ impl DmpClient {
     ) -> Result<(), ClientError> {
         let now = unix_now();
         let exp = now.saturating_add(ttl);
+        // A group copy never falls back to the long-term key. A member with
+        // no fresh prekey is simply owed the copy, and it is retried later.
         let msg_id = self
-            .publish_payload(&self.group_writer, to, payload, now, exp)
-            .await?;
+            .publish_payload(&self.group_writer, to, payload, now, exp, false)
+            .await?
+            .msg_id;
         // The copy is out. A claim only helps somebody who does not know us
         // yet to find it, so a zone that refuses one is not a failed copy.
         self.publish_claims(
