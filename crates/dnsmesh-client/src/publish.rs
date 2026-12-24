@@ -64,14 +64,26 @@ impl DmpClient {
         Ok(())
     }
 
+    /// Start a new activation on this computer: every prekey already held
+    /// stays able to open messages sent to it but is never published again,
+    /// so the next refresh advertises only prekeys made from now on. Call
+    /// after taking over an account that was in use on another computer.
+    /// Returns how many prekeys stopped being publishable.
+    pub fn start_new_activation(&self) -> Result<u64, ClientError> {
+        Ok(self.prekeys.stop_publishing_all()?)
+    }
+
     /// Generate `count` new prekeys, sign each, publish to the prekey RRset,
     /// and persist private halves to the local prekey store.
     ///
     /// `ttl_seconds` sets the signed expiry and the stored one, and is passed
     /// to the writer as the record's TTL, matching Python `refresh_prekeys`.  Returns the
     /// number of prekeys the name now advertises, which is not just the batch
-    /// this call generated: the RRset is rebuilt from the live set, so a
-    /// refresh of 10 against a pool of 10 still live answers 20. At most
+    /// this call generated: the RRset is rebuilt from the live, publishable
+    /// set, so a refresh of 10 against a pool of 10 still live and
+    /// publishable answers 20. Prekeys from before
+    /// [`Self::start_new_activation`] still open messages but are not counted
+    /// or advertised. At most
     /// [`MAX_ADVERTISED_PREKEYS`] are advertised, the ones that expire last,
     /// and `count` is capped to the same number. Also deletes private halves
     /// too old for any message to still need them.
@@ -143,7 +155,7 @@ mod tests {
 
     use dnsmesh_core::identity::IdentityRecord;
     use dnsmesh_core::prekeys::Prekey;
-    use dnsmesh_net::{DnsRecordReader, InMemoryDnsStore};
+    use dnsmesh_net::{DnsRecordReader, DnsRecordWriter, InMemoryDnsStore};
 
     use crate::client::DmpClientConfig;
 
@@ -277,6 +289,45 @@ mod tests {
         );
     }
 
+    /// A take-over starts a new activation: the refresh after it publishes
+    /// only prekeys made after it, even though the old ones expire later and
+    /// are still held to open messages already sent to them.
+    #[tokio::test]
+    async fn refresh_after_new_activation_publishes_only_new_prekeys() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let client = make_client("fay", store.clone()).await;
+        let name = prekey_rrset_name(&client.username, &client.domain);
+        let spk = client.crypto.signing_public_key_bytes();
+
+        client.refresh_prekeys(50, 7200).await.unwrap();
+        let old: HashSet<u32> = client
+            .prekeys
+            .list_live_ids()
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(client.start_new_activation().unwrap(), 50);
+        client.refresh_prekeys(50, 3600).await.unwrap();
+
+        let advertised: HashSet<u32> = store
+            .query_txt_record(&name)
+            .await
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                Prekey::parse_and_verify(r, &spk)
+                    .expect("advertised prekey must verify")
+                    .prekey_id
+            })
+            .collect();
+        assert_eq!(advertised.len(), 50);
+        assert!(
+            advertised.is_disjoint(&old),
+            "a prekey from before the take-over is advertised again",
+        );
+    }
+
     /// The app's own refresh, done twice inside one prekey lifetime: 50, then
     /// 50 more while the first 50 are still live. The second refresh used to
     /// write all 100 to the name, and a node refuses any name left holding more
@@ -395,5 +446,76 @@ mod tests {
         assert_eq!(bob.prekeys.count_live().unwrap(), 1);
         assert_eq!(bob.receive_messages().await.unwrap().len(), 1);
         assert_eq!(bob.prekeys.count_live().unwrap(), 0);
+    }
+
+    /// On a computer that is not the one in use, opening a message still
+    /// retires the prekey's private half locally (forward secrecy is
+    /// unchanged), but nothing is deleted on the node: the write gate
+    /// refuses it, and the record stays for the computer in use to manage.
+    #[tokio::test]
+    async fn opening_a_message_when_not_in_use_retires_locally_only() {
+        let (store, name, before) = open_one_message(false).await;
+        assert_eq!(
+            store.query_txt_record(&name).await.unwrap().unwrap(),
+            before,
+            "a computer not in use deleted a record on the node"
+        );
+    }
+
+    /// The control for the test above: the same receive on the computer in
+    /// use does unpublish the prekey, so the test above sees the gate at
+    /// work and not a receive that never tries to delete.
+    #[tokio::test]
+    async fn opening_a_message_in_use_unpublishes_the_prekey() {
+        let (store, name, _) = open_one_message(true).await;
+        let after = store.query_txt_record(&name).await.unwrap();
+        assert!(
+            after.as_ref().is_none_or(Vec::is_empty),
+            "the used prekey is still advertised: {after:?}"
+        );
+    }
+
+    /// One computer sends itself one message on a prekey, then opens it
+    /// with the write gate set to `in_use_when_opening`. Returns the store,
+    /// the prekey name and the RRset before opening.
+    async fn open_one_message(
+        in_use_when_opening: bool,
+    ) -> (Arc<InMemoryDnsStore>, String, Vec<String>) {
+        use dnsmesh_net::GatedWriter;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let store = Arc::new(InMemoryDnsStore::new());
+        let in_use = Arc::new(AtomicBool::new(true));
+        let gated: Arc<dyn DnsRecordWriter> =
+            Arc::new(GatedWriter::new(store.clone(), in_use.clone()));
+        let cfg = DmpClientConfig {
+            username: "gus".to_string(),
+            passphrase: "passphrase-for-gus".to_string(),
+            domain: "mesh.local".to_string(),
+            kdf_salt: Some(salt_bytes("gus")),
+            db_path: None,
+            writer: gated,
+            reader: store.clone(),
+            rotation_chain_enabled: false,
+        };
+        let gus = DmpClient::new(cfg).await.unwrap();
+        gus.publish_identity(false).await.unwrap();
+        gus.refresh_prekeys(1, 3600).await.unwrap();
+        let contact = gus.fetch_identity("gus@mesh.local").await.unwrap();
+        gus.add_contact(contact).await.unwrap();
+        gus.send_message("gus@mesh.local", b"hi").await.unwrap();
+        let name = prekey_rrset_name(&gus.username, &gus.domain);
+        let before = store.query_txt_record(&name).await.unwrap().unwrap();
+        assert_eq!(before.len(), 1);
+
+        in_use.store(in_use_when_opening, Ordering::SeqCst);
+        let got = gus.receive_messages().await.unwrap();
+        assert_eq!(got.len(), 1, "the message must still be delivered");
+        assert_eq!(
+            gus.prekeys.count_live().unwrap(),
+            0,
+            "the private half must still be retired locally"
+        );
+        (store, name, before)
     }
 }

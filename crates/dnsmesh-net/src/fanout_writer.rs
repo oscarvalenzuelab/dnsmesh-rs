@@ -104,9 +104,17 @@ impl FanoutWriter {
 
     /// Tally per-target outcomes: count successful (`Ok(true)`) responses,
     /// log every failure, and return whether the quorum policy holds.
-    fn tally(&self, op: &'static str, results: Vec<Result<bool, NetError>>) -> bool {
+    /// `Ok(true)` on quorum. A miss in which some target refused the login
+    /// key is that refusal, so a write gate around the fanout sees it;
+    /// any other miss is `Ok(false)`.
+    fn tally(
+        &self,
+        op: &'static str,
+        results: Vec<Result<bool, NetError>>,
+    ) -> Result<bool, NetError> {
         let total = results.len();
         let mut acks: usize = 0;
+        let mut refused = None;
         for (idx, result) in results.into_iter().enumerate() {
             match result {
                 Ok(true) => acks += 1,
@@ -120,10 +128,16 @@ impl FanoutWriter {
                         error = %err,
                         "fanout writer: target errored",
                     );
+                    if refused.is_none() && matches!(err, NetError::UpdateUnauthorized { .. }) {
+                        refused = Some(err);
+                    }
                 }
             }
         }
-        self.quorum.satisfied(total, acks)
+        if self.quorum.satisfied(total, acks) {
+            return Ok(true);
+        }
+        refused.map_or(Ok(false), Err)
     }
 }
 
@@ -146,7 +160,7 @@ impl DnsRecordWriter for FanoutWriter {
             })
             .collect::<Vec<_>>();
         let results = join_all(futures).await;
-        Ok(self.tally("publish", results))
+        self.tally("publish", results)
     }
 
     async fn delete_txt_record(&self, name: &str, value: Option<&str>) -> Result<bool, NetError> {
@@ -161,7 +175,7 @@ impl DnsRecordWriter for FanoutWriter {
             })
             .collect::<Vec<_>>();
         let results = join_all(futures).await;
-        Ok(self.tally("delete", results))
+        self.tally("delete", results)
     }
 }
 
@@ -215,6 +229,55 @@ mod tests {
         ) -> Result<bool, NetError> {
             Err(NetError::Transport("synthetic delete failure".into()))
         }
+    }
+
+    /// Refuses every write as a refused login key.
+    struct RefusedKeyWriter;
+
+    #[async_trait]
+    impl DnsRecordWriter for RefusedKeyWriter {
+        async fn publish_txt_record(&self, name: &str, _: &str, _: u32) -> Result<bool, NetError> {
+            Err(NetError::UpdateUnauthorized {
+                name: name.into(),
+                server: "192.0.2.1:53".into(),
+                detail: "unusable reply over UDP".into(),
+            })
+        }
+        async fn delete_txt_record(&self, name: &str, _: Option<&str>) -> Result<bool, NetError> {
+            self.publish_txt_record(name, "", 0).await
+        }
+    }
+
+    /// A refused login key must reach whoever wraps the fanout (the write
+    /// gate), not be folded into a quorum miss that looks like any other.
+    #[tokio::test]
+    async fn a_refused_login_key_is_passed_up_when_quorum_fails() {
+        let writer = FanoutWriter::new(
+            vec![Arc::new(RefusedKeyWriter), Arc::new(AlwaysFalseWriter)],
+            Quorum::All,
+        );
+        let got = writer.publish_txt_record("n.example.com", "v", 60).await;
+        assert!(
+            matches!(got, Err(NetError::UpdateUnauthorized { .. })),
+            "got {got:?}"
+        );
+        let got = writer.delete_txt_record("n.example.com", None).await;
+        assert!(
+            matches!(got, Err(NetError::UpdateUnauthorized { .. })),
+            "got {got:?}"
+        );
+    }
+
+    /// With quorum met, the refusal of one target does not fail the write.
+    #[tokio::test]
+    async fn a_refusal_with_quorum_met_is_still_a_success() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let writer =
+            FanoutWriter::new(vec![store.clone(), Arc::new(RefusedKeyWriter)], Quorum::Any);
+        assert!(matches!(
+            writer.publish_txt_record("n.example.com", "v", 60).await,
+            Ok(true)
+        ));
     }
 
     #[tokio::test]

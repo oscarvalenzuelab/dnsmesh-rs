@@ -23,13 +23,14 @@
 //!   not a transport problem. Each attempt signs its own copy of the
 //!   UPDATE, so the TCP send carries a fresh TSIG rather than a replay of
 //!   the UDP one.
-//! - Failures come back as errors carrying their cause. A reply from the
-//!   server that is not NOERROR, or that cannot be verified, is
-//!   [`NetError::UpdateRejected`]. No usable reply on either transport
+//! - Failures come back as errors carrying their cause. A verified reply
+//!   that is not NOERROR is [`NetError::UpdateRejected`]. A reply that
+//!   cannot be verified with our key is [`NetError::UpdateUnauthorized`]:
+//!   most likely the node refused the login key itself. No usable reply on either transport
 //!   (silence, a refused connect, a stream closed or reset) is
 //!   [`NetError::UpdateNoResponse`], naming what happened on each. An
-//!   owner name outside the zone is the one case still reported as
-//!   `Ok(false)`, since nothing was sent.
+//!   owner name outside the zone is an error naming the zone, since
+//!   nothing was sent.
 //!
 //! Hostname resolution is the caller's job. Unlike the Python writer
 //! (which threads a `ResolverPool` into `_resolve_to_ip`), this Rust
@@ -39,6 +40,8 @@
 //! coupling the writer to a particular pool implementation.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -112,6 +115,11 @@ pub struct DnsUpdateWriter {
     tsig_key: TsigKey,
     timeout: Duration,
     fudge_secs: u16,
+    /// The "in use here" flag a [`crate::GatedWriter`] around this writer
+    /// shares. Checked again before a TCP retry, so a write that passed the
+    /// gate and then waited on a silent UDP does not send anew once another
+    /// write has seen the key refused.
+    gate: Option<Arc<AtomicBool>>,
 }
 
 impl DnsUpdateWriter {
@@ -137,7 +145,16 @@ impl DnsUpdateWriter {
             tsig_key: config.tsig_key,
             timeout: config.timeout,
             fudge_secs: config.fudge_secs,
+            gate: None,
         })
+    }
+
+    /// Share the "in use here" flag of the [`crate::GatedWriter`] that wraps
+    /// this writer, so a retry after a silent UDP is checked against it.
+    #[must_use]
+    pub fn with_gate(mut self, gate: Arc<AtomicBool>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// Build the in-memory UPDATE message for a TXT add. Pulled out so
@@ -265,10 +282,12 @@ impl DnsUpdateWriter {
                 // unsigned NOTAUTH/BADKEY that fails TSIG verification).
                 // The server answered, so no TCP retry.
                 tracing::warn!("DNS UPDATE UDP for {}/{} failed: {}", op, name, e);
-                return Err(NetError::UpdateRejected {
+                // A reply that cannot be verified with our key most likely
+                // means the node refused the key itself (unsigned BADKEY/BADSIG).
+                return Err(NetError::UpdateUnauthorized {
                     name: name.to_string(),
                     server: self.server.to_string(),
-                    rcode: format!("unusable reply over UDP: {e}"),
+                    detail: format!("unusable reply over UDP: {e}"),
                 });
             }
         };
@@ -278,6 +297,15 @@ impl DnsUpdateWriter {
             name,
             udp_leg
         );
+        if self
+            .gate
+            .as_ref()
+            .is_some_and(|g| !g.load(Ordering::SeqCst))
+        {
+            return Err(NetError::NotInUseHere {
+                name: name.to_string(),
+            });
+        }
         // The unsigned message goes down again: the TCP multiplexer signs
         // it itself, with a fresh time and MAC for this send.
         let tcp_leg = match self.send_tcp(&message, signer, provider).await {
@@ -291,10 +319,12 @@ impl DnsUpdateWriter {
                     udp_leg,
                     e
                 );
-                return Err(NetError::UpdateRejected {
+                // A reply that cannot be verified with our key most likely
+                // means the node refused the key itself (unsigned BADKEY/BADSIG).
+                return Err(NetError::UpdateUnauthorized {
                     name: name.to_string(),
                     server: self.server.to_string(),
-                    rcode: format!("unusable reply over TCP: {e}"),
+                    detail: format!("unusable reply over TCP: {e}"),
                 });
             }
         };
@@ -485,14 +515,9 @@ impl DnsRecordWriter for DnsUpdateWriter {
     ) -> Result<bool, NetError> {
         let message = match self.build_replace_message(name, values, ttl_seconds) {
             Ok(msg) => msg,
-            Err(e) => {
-                tracing::warn!(
-                    "DNS UPDATE replace for {} aborted: could not assemble: {}",
-                    name,
-                    e
-                );
-                return Ok(false);
-            }
+            // Returned for the same reason as in `publish_txt_record`:
+            // nothing was sent, and the caller can only report why if told.
+            Err(e) => return Err(e),
         };
         // A node that predates RRset-delete support refuses the whole packet,
         // adds included. Measured against a live node on 2026-12-22: the
@@ -1125,6 +1150,36 @@ mod tests {
         drop(silent_udp);
     }
 
+    /// The gate closed (another write saw the key refused) while this one
+    /// waited on a silent UDP: it must not go on to a fresh TCP send.
+    #[tokio::test]
+    async fn a_gate_closed_during_the_udp_wait_stops_the_tcp_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let (silent_udp, tcp) = bind_udp_and_tcp();
+        let server = silent_udp.local_addr().unwrap();
+        let gate = Arc::new(AtomicBool::new(true));
+        let writer = writer_for(server).with_gate(Arc::clone(&gate));
+        let closer = {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move {
+                tokio::time::sleep(SHORT_TIMEOUT / 4).await;
+                gate.store(false, Ordering::SeqCst);
+            })
+        };
+
+        let got = writer
+            .publish_txt_record("alice.example.com", "value", 60)
+            .await;
+        closer.await.unwrap();
+        assert!(
+            matches!(got, Err(NetError::NotInUseHere { .. })),
+            "got {got:?}"
+        );
+        assert_no_tcp_connection(&tcp, "gate closed during UDP wait");
+        drop(silent_udp);
+    }
+
     #[tokio::test]
     async fn refused_over_udp_is_an_answer_and_is_not_retried_over_tcp() {
         let (udp, tcp) = bind_udp_and_tcp();
@@ -1206,10 +1261,20 @@ mod tests {
                 .expect_err(case);
             udp_server.join().unwrap();
 
-            assert!(
-                matches!(err, NetError::UpdateRejected { .. }),
-                "{case}: a server answer must be UpdateRejected, got {err:?}"
-            );
+            if case == "NOTAUTH with unsigned BADKEY" {
+                // Not verifiable with our key: the key itself was refused.
+                assert!(
+                    matches!(err, NetError::UpdateUnauthorized { .. }),
+                    "{case}: an unverifiable refusal must be UpdateUnauthorized, got {err:?}"
+                );
+            } else {
+                // Signed with our key, so the key works; this is a refusal
+                // of the request, not of the login.
+                assert!(
+                    matches!(err, NetError::UpdateRejected { .. }),
+                    "{case}: a verified server answer must be UpdateRejected, got {err:?}"
+                );
+            }
             assert_no_tcp_connection(&tcp, case);
         }
     }
@@ -1311,6 +1376,24 @@ mod tests {
             .delete_txt_record("id-21d3d18b18dc2827.dmp.dnsmesh.de", Some("v=dmp1"))
             .await
             .expect_err("a delete outside the signing zone cannot be sent");
+        assert!(failed.to_string().contains("dmp.dnsmesh.pro"));
+    }
+
+    /// The same for a whole-RRset replace (the prekey refresh path): a
+    /// misconfigured zone must not surface as a generic "publish failed".
+    #[tokio::test]
+    async fn a_replace_outside_the_zone_also_says_why() {
+        let writer = DnsUpdateWriter::new(DnsUpdateWriterConfig::new(
+            "dmp.dnsmesh.pro",
+            test_server(),
+            test_key(),
+        ))
+        .unwrap();
+
+        let failed = writer
+            .replace_txt_rrset("prekeys.id-21d3d18b18dc.dmp.dnsmesh.de", &["v".into()], 60)
+            .await
+            .expect_err("a replace outside the signing zone cannot be sent");
         assert!(failed.to_string().contains("dmp.dnsmesh.pro"));
     }
 }

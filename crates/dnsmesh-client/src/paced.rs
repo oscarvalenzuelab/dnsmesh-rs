@@ -63,6 +63,11 @@ impl DnsRecordWriter for PacedWriter {
                 // A writer for several servers answers `false` when too few
                 // of them took the record, also if that was a timeout.
                 Ok(false) => tracing::debug!(name, "write not taken, trying again"),
+                // Another try cannot help: the login key was refused, or
+                // this computer is not the one in use. Say so at once.
+                Err(e @ (NetError::UpdateUnauthorized { .. } | NetError::NotInUseHere { .. })) => {
+                    return Err(e);
+                }
                 Err(e) => tracing::debug!(name, error = %e, "write failed, trying again"),
             }
             sleep(wait).await;
@@ -130,6 +135,53 @@ mod tests {
 
         async fn delete_txt_record(&self, _: &str, _: Option<&str>) -> Result<bool, NetError> {
             Ok(true)
+        }
+    }
+
+    /// Answers every publish with `err` and counts the calls. Deletes are
+    /// not used by the test and always succeed.
+    struct Refuses {
+        err: fn() -> NetError,
+        calls: Mutex<u32>,
+    }
+
+    #[async_trait]
+    impl DnsRecordWriter for Refuses {
+        async fn publish_txt_record(&self, _: &str, _: &str, _: u32) -> Result<bool, NetError> {
+            *self.calls.lock() += 1;
+            Err((self.err)())
+        }
+        async fn delete_txt_record(&self, _: &str, _: Option<&str>) -> Result<bool, NetError> {
+            Ok(true)
+        }
+    }
+
+    /// Trying again cannot help when the login key was refused, or when
+    /// this computer is not the one in use: the caller must get that
+    /// answer at once, not a later local refusal after two waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_login_or_a_closed_gate_is_not_retried() {
+        let cases: [fn() -> NetError; 2] = [
+            || NetError::UpdateUnauthorized {
+                name: "n".into(),
+                server: "s".into(),
+                detail: "unusable reply over UDP".into(),
+            },
+            || NetError::NotInUseHere { name: "n".into() },
+        ];
+        for err in cases {
+            let node = Arc::new(Refuses {
+                err,
+                calls: Mutex::new(0),
+            });
+            let writer = PacedWriter::new(node.clone());
+            let got = writer.publish_txt_record("n", "v", 60).await.unwrap_err();
+            assert_eq!(*node.calls.lock(), 1, "retried {got:?}");
+            assert_eq!(
+                got.to_string(),
+                err().to_string(),
+                "the original answer must reach the caller"
+            );
         }
     }
 
