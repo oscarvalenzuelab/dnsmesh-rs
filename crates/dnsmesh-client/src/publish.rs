@@ -752,6 +752,8 @@ mod tests {
         before_replace: std::sync::Mutex<Option<RaceHook>>,
         /// Every delete answers that nothing was deleted.
         refuse_deletes: std::sync::atomic::AtomicBool,
+        /// Values every delete was asked to remove.
+        deletes: std::sync::Mutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
@@ -771,6 +773,9 @@ mod tests {
             name: &str,
             value: Option<&str>,
         ) -> Result<bool, dnsmesh_net::NetError> {
+            if let Some(v) = value {
+                self.deletes.lock().unwrap().push(v.to_string());
+            }
             if self
                 .refuse_deletes
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -806,6 +811,7 @@ mod tests {
             store: store.clone(),
             before_replace: std::sync::Mutex::new(None),
             refuse_deletes: std::sync::atomic::AtomicBool::new(false),
+            deletes: std::sync::Mutex::new(Vec::new()),
         });
         let cfg = DmpClientConfig {
             username: "rita".to_string(),
@@ -873,6 +879,7 @@ mod tests {
             store: store.clone(),
             before_replace: std::sync::Mutex::new(None),
             refuse_deletes: std::sync::atomic::AtomicBool::new(false),
+            deletes: std::sync::Mutex::new(Vec::new()),
         });
         let cfg = DmpClientConfig {
             username: "nora".to_string(),
@@ -923,6 +930,7 @@ mod tests {
             store: store.clone(),
             before_replace: std::sync::Mutex::new(None),
             refuse_deletes: std::sync::atomic::AtomicBool::new(false),
+            deletes: std::sync::Mutex::new(Vec::new()),
         });
         let cfg = DmpClientConfig {
             username: "otto".to_string(),
@@ -941,6 +949,7 @@ mod tests {
             .refuse_deletes
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let used = client.prekeys.list_live_ids().unwrap()[0];
+        let used_wire = client.prekeys.get_wire(used).unwrap().unwrap();
         let weak = Arc::downgrade(&client);
         *writer.before_replace.lock().unwrap() = Some(Box::new(move || {
             Box::pin(async move {
@@ -950,6 +959,11 @@ mod tests {
 
         let count = client.refresh_prekeys(4, 3600).await.unwrap();
 
+        assert_eq!(
+            *writer.deletes.lock().unwrap(),
+            [used_wire],
+            "the used prekey must be taken out again",
+        );
         let held = store.query_txt_record(&name).await.unwrap().unwrap();
         assert_eq!(count as usize, held.len());
     }
