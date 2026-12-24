@@ -313,17 +313,14 @@ impl PrekeyStore {
         Ok(n as u64)
     }
 
-    /// Stop publishing the prekeys in `ids`, without deleting any. Returns
-    /// how many rows changed.
-    pub fn stop_publishing(&self, ids: &[u32]) -> Result<u64, StorageError> {
+    /// Stop publishing every prekey that expires after `cutoff` (unix
+    /// seconds), without deleting any. Returns how many rows changed.
+    pub fn stop_publishing_expiring_after(&self, cutoff: u64) -> Result<u64, StorageError> {
         let conn = self.conn.lock();
-        let mut n = 0;
-        for id in ids {
-            n += conn.execute(
-                "UPDATE prekeys SET publishable = 0 WHERE prekey_id = ?1 AND publishable = 1",
-                params![id],
-            )?;
-        }
+        let n = conn.execute(
+            "UPDATE prekeys SET publishable = 0 WHERE publishable = 1 AND exp > ?1",
+            params![i64_secs(cutoff)],
+        )?;
         Ok(n as u64)
     }
 
