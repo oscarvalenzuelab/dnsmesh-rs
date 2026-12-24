@@ -150,16 +150,16 @@ impl DmpClient {
         let advertised = self
             .prekeys
             .newest_publishable_ids(MAX_ADVERTISED_PREKEYS)?;
-        let mut wires: Vec<String> = Vec::with_capacity(advertised.len());
+        let mut wires: Vec<(u32, String)> = Vec::with_capacity(advertised.len());
         for prekey_id in advertised {
             if let Some(wire) = self.prekeys.get_wire(prekey_id)? {
-                wires.push(wire);
+                wires.push((prekey_id, wire));
             }
         }
-        let published = u32::try_from(wires.len()).unwrap_or(u32::MAX);
+        let values: Vec<String> = wires.iter().map(|(_, w)| w.clone()).collect();
         let replaced = self
             .writer
-            .replace_txt_rrset(&name, &wires, ttl_u32)
+            .replace_txt_rrset(&name, &values, ttl_u32)
             .await?;
         if !replaced {
             return Err(ClientError::PublishFailed {
@@ -167,7 +167,42 @@ impl DmpClient {
                 name,
             });
         }
-        Ok(published)
+        let used = self.take_back_used(&name, &wires).await?;
+        Ok(u32::try_from(wires.len() - used).unwrap_or(u32::MAX))
+    }
+
+    /// Delete the records of prekeys in `wires` that were used while the
+    /// write was on its way. They were in the snapshot it was built from, so
+    /// it put them back after opening the message took them out, and ten
+    /// minutes later nothing can open a message sent to them. A prekey used
+    /// after this check is taken out by the receive path itself, which
+    /// deletes its record after the write has landed. Returns how many were
+    /// found. A delete that fails is logged; the next refresh drops it.
+    async fn take_back_used(
+        &self,
+        name: &str,
+        wires: &[(u32, String)],
+    ) -> Result<usize, ClientError> {
+        let still: std::collections::HashSet<u32> = self
+            .prekeys
+            .newest_publishable_ids(MAX_ADVERTISED_PREKEYS)?
+            .into_iter()
+            .collect();
+        let mut used = 0;
+        for (prekey_id, wire) in wires {
+            if still.contains(prekey_id) {
+                continue;
+            }
+            used += 1;
+            match self.writer.delete_txt_record(name, Some(wire)).await {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(prekey_id, name, "used prekey was published again"),
+                Err(e) => {
+                    tracing::warn!(prekey_id, name, error = %e, "used prekey was published again");
+                }
+            }
+        }
+        Ok(used)
     }
 }
 
@@ -706,5 +741,117 @@ mod tests {
             "the private half must still be retired locally"
         );
         (store, name, before)
+    }
+
+    type RaceHook =
+        Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
+    /// Runs `before_replace` once, inside the next replace and before it
+    /// lands, as a message being opened during a refresh would.
+    struct RacingWriter {
+        store: Arc<InMemoryDnsStore>,
+        before_replace: std::sync::Mutex<Option<RaceHook>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DnsRecordWriter for RacingWriter {
+        async fn publish_txt_record(
+            &self,
+            name: &str,
+            value: &str,
+            ttl_seconds: u32,
+        ) -> Result<bool, dnsmesh_net::NetError> {
+            self.store
+                .publish_txt_record(name, value, ttl_seconds)
+                .await
+        }
+        async fn delete_txt_record(
+            &self,
+            name: &str,
+            value: Option<&str>,
+        ) -> Result<bool, dnsmesh_net::NetError> {
+            self.store.delete_txt_record(name, value).await
+        }
+        async fn replace_txt_rrset(
+            &self,
+            name: &str,
+            values: &[String],
+            ttl_seconds: u32,
+        ) -> Result<bool, dnsmesh_net::NetError> {
+            let hook = self.before_replace.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+            self.store
+                .replace_txt_rrset(name, values, ttl_seconds)
+                .await
+        }
+    }
+
+    /// A prekey used while a refresh is writing was in the refresh's
+    /// snapshot, so the write puts it back after the receive path took it
+    /// out. Ten minutes later nothing can open a message sent to it, and it
+    /// stays advertised until the next refresh.
+    #[tokio::test]
+    async fn a_prekey_used_during_a_refresh_is_not_put_back() {
+        let store = Arc::new(InMemoryDnsStore::new());
+        let writer = Arc::new(RacingWriter {
+            store: store.clone(),
+            before_replace: std::sync::Mutex::new(None),
+        });
+        let cfg = DmpClientConfig {
+            username: "rita".to_string(),
+            passphrase: "passphrase-for-rita".to_string(),
+            domain: "mesh.local".to_string(),
+            kdf_salt: Some(salt_bytes("rita")),
+            db_path: None,
+            writer: writer.clone(),
+            reader: store.clone(),
+            rotation_chain_enabled: false,
+        };
+        let client = Arc::new(DmpClient::new(cfg).await.unwrap());
+        let name = prekey_rrset_name(&client.username, &client.domain);
+        let spk = client.crypto.signing_public_key_bytes();
+        client.refresh_prekeys(4, 3600).await.unwrap();
+
+        let used = client.prekeys.list_live_ids().unwrap()[0];
+        let used_wire = client.prekeys.get_wire(used).unwrap().unwrap();
+        let weak = Arc::downgrade(&client);
+        let race_store = store.clone();
+        let race_name = name.clone();
+        *writer.before_replace.lock().unwrap() = Some(Box::new(move || {
+            Box::pin(async move {
+                // What opening a message does: retire the prekey, then delete
+                // its record. Both land before the refresh's write does.
+                let client = weak.upgrade().unwrap();
+                assert!(client.prekeys.retire(used).unwrap());
+                let deleted = race_store
+                    .delete_txt_record(&race_name, Some(&used_wire))
+                    .await;
+                assert!(deleted.unwrap());
+            })
+        }));
+
+        let advertised_count = client.refresh_prekeys(4, 3600).await.unwrap();
+        assert!(writer.before_replace.lock().unwrap().is_none(), "race ran");
+
+        let advertised: Vec<u32> = store
+            .query_txt_record(&name)
+            .await
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|r| Prekey::parse_and_verify(r, &spk).unwrap().prekey_id)
+            .collect();
+        assert!(
+            !advertised.contains(&used),
+            "prekey {used} was used during the refresh and is advertised again",
+        );
+        let mut live = client.prekeys.list_live_ids().unwrap();
+        let mut seen = advertised.clone();
+        live.sort_unstable();
+        seen.sort_unstable();
+        assert_eq!(seen, live, "DNS must advertise exactly the prekeys held");
+        assert_eq!(advertised_count as usize, advertised.len());
     }
 }
