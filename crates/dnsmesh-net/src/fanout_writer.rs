@@ -115,6 +115,7 @@ impl FanoutWriter {
         let total = results.len();
         let mut acks: usize = 0;
         let mut refused = None;
+        let mut unsigned = None;
         for (idx, result) in results.into_iter().enumerate() {
             match result {
                 Ok(true) => acks += 1,
@@ -130,6 +131,8 @@ impl FanoutWriter {
                     );
                     if refused.is_none() && matches!(err, NetError::UpdateUnauthorized { .. }) {
                         refused = Some(err);
+                    } else if unsigned.is_none() && matches!(err, NetError::UpdateUnsigned { .. }) {
+                        unsigned = Some(err);
                     }
                 }
             }
@@ -137,7 +140,9 @@ impl FanoutWriter {
         if self.quorum.satisfied(total, acks) {
             return Ok(true);
         }
-        refused.map_or(Ok(false), Err)
+        // A refused key decides; failing that, an unsigned answer names its
+        // cause better than a bare quorum miss.
+        refused.or(unsigned).map_or(Ok(false), Err)
     }
 }
 
@@ -265,6 +270,44 @@ mod tests {
         assert!(
             matches!(got, Err(NetError::UpdateUnauthorized { .. })),
             "got {got:?}"
+        );
+    }
+
+    /// Answers every write with no signature, as a middlebox would.
+    struct UnsignedWriter;
+
+    #[async_trait]
+    impl DnsRecordWriter for UnsignedWriter {
+        async fn publish_txt_record(&self, name: &str, _: &str, _: u32) -> Result<bool, NetError> {
+            Err(NetError::UpdateUnsigned {
+                name: name.into(),
+                server: "192.0.2.1:53".into(),
+                detail: "UDP: missing tsig; TCP: missing tsig".into(),
+            })
+        }
+        async fn delete_txt_record(&self, name: &str, _: Option<&str>) -> Result<bool, NetError> {
+            self.publish_txt_record(name, "", 0).await
+        }
+    }
+
+    /// An unsigned answer names its cause, so it reaches the caller rather
+    /// than a quorum miss that says nothing; a refused key still wins.
+    #[tokio::test]
+    async fn an_unsigned_answer_is_passed_up_when_quorum_fails() {
+        let writer = FanoutWriter::new(
+            vec![Arc::new(UnsignedWriter), Arc::new(AlwaysFalseWriter)],
+            Quorum::All,
+        );
+        let got = writer.publish_txt_record("n.example.com", "v", 60).await;
+        assert!(matches!(got, Err(NetError::UpdateUnsigned { .. })), "got {got:?}");
+        let writer = FanoutWriter::new(
+            vec![Arc::new(UnsignedWriter), Arc::new(RefusedKeyWriter)],
+            Quorum::All,
+        );
+        let got = writer.publish_txt_record("n.example.com", "v", 60).await;
+        assert!(
+            matches!(got, Err(NetError::UpdateUnauthorized { .. })),
+            "a refused key decides over an unsigned answer: {got:?}"
         );
     }
 

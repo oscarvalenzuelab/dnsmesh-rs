@@ -54,6 +54,23 @@ pub enum NetError {
         server: String,
         detail: String,
     },
+    /// The reply to a DNS UPDATE carried no signature at all, over every
+    /// transport tried. A node signs every answer to a signed update, its
+    /// refusals included, so an answer with no TSIG record did not come
+    /// from the node: something on the network path, such as a router or
+    /// an internet provider, answered in its place. This says nothing
+    /// about the login key and must not be read as another computer
+    /// taking over; that is [`NetError::UpdateUnauthorized`].
+    #[error(
+        "{server} answered the update for {name} with no signature ({detail}); \
+         something on the network, such as a router or internet provider, is \
+         probably answering DNS in the node's place"
+    )]
+    UpdateUnsigned {
+        name: String,
+        server: String,
+        detail: String,
+    },
     /// A write was not sent because this computer is not the one in use for
     /// the account. See [`crate::GatedWriter`].
     #[error(

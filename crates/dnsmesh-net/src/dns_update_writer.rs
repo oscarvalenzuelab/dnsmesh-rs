@@ -26,7 +26,10 @@
 //! - Failures come back as errors carrying their cause. A verified reply
 //!   that is not NOERROR is [`NetError::UpdateRejected`]. A reply that
 //!   cannot be verified with our key is [`NetError::UpdateUnauthorized`]:
-//!   most likely the node refused the login key itself. No usable reply on either transport
+//!   most likely the node refused the login key itself. A reply with no
+//!   signature at all did not come from the node; UDP is then retried
+//!   over TCP, and if nothing signed comes back the error is
+//!   [`NetError::UpdateUnsigned`]. No usable reply on either transport
 //!   (silence, a refused connect, a stream closed or reset) is
 //!   [`NetError::UpdateNoResponse`], naming what happened on each. An
 //!   owner name outside the zone is an error naming the zone, since
@@ -273,10 +276,18 @@ impl DnsUpdateWriter {
             .send_udp(&message, signer.clone(), provider.clone())
             .await;
         // Why UDP did not settle it, for the error if TCP fails as well.
+        let mut udp_unsigned = false;
         let udp_leg = match udp_outcome {
             UdpOutcome::Ok(resp) => return self.check_rcode(&resp, op, name),
             UdpOutcome::Truncated => "UDP: response truncated".to_string(),
             UdpOutcome::NoAnswer(what) => format!("UDP: {what}"),
+            // No signature at all: not the node's answer, so something on
+            // the path answered UDP in its place. TCP may get past it.
+            UdpOutcome::BadReply(e) if is_unsigned_reply(&e) => {
+                tracing::warn!("DNS UPDATE UDP for {}/{} came back unsigned: {}", op, name, e);
+                udp_unsigned = true;
+                format!("UDP: {e}")
+            }
             UdpOutcome::BadReply(e) => {
                 // A reply arrived and could not be used (most often an
                 // unsigned NOTAUTH/BADKEY that fails TSIG verification).
@@ -310,6 +321,13 @@ impl DnsUpdateWriter {
         // it itself, with a fresh time and MAC for this send.
         let tcp_leg = match self.send_tcp(&message, signer, provider).await {
             Exchange::Answered(resp) => return self.check_rcode(&resp, op, name),
+            Exchange::BadReply(e) if is_unsigned_reply(&e) => {
+                return Err(self.unsigned(name, format!("{udp_leg}; TCP: {e}")));
+            }
+            Exchange::NoAnswer(what) if udp_unsigned => {
+                // The only answer that came back had no signature.
+                return Err(self.unsigned(name, format!("{udp_leg}; TCP: {what}")));
+            }
             Exchange::NoAnswer(what) => format!("TCP: {what}"),
             Exchange::BadReply(e) => {
                 tracing::warn!(
@@ -341,6 +359,20 @@ impl DnsUpdateWriter {
             server: self.server.to_string(),
             tried,
         })
+    }
+
+    fn unsigned(&self, name: &str, detail: String) -> NetError {
+        tracing::warn!(
+            "DNS UPDATE for {}: {} answered with no signature ({})",
+            name,
+            self.server,
+            detail
+        );
+        NetError::UpdateUnsigned {
+            name: name.to_string(),
+            server: self.server.to_string(),
+            detail,
+        }
     }
 
     /// Turn a server's answer into the call's result: NOERROR is success,
@@ -440,6 +472,19 @@ enum Exchange {
     /// Bytes came back from the server but did not make a usable
     /// response: TSIG verification failed, or the reply did not parse.
     BadReply(String),
+}
+
+/// Whether an unusable reply carried no TSIG record at all. A node signs
+/// every answer to a signed UPDATE, its refusals included (an unknown key
+/// still gets an unsigned TSIG record with BADKEY), so a reply with none
+/// came from something else on the path. hickory reports this only as
+/// text: the first message is a reply with no additional records, the
+/// second a reply whose last additional record is not a TSIG, such as a
+/// bare EDNS OPT. Both are pinned by tests against real replies, so a
+/// rewording in hickory fails a test instead of passing silently.
+fn is_unsigned_reply(detail: &str) -> bool {
+    detail.contains("missing tsig from response that must be authenticated")
+        || detail.contains("TSIG signature record not found")
 }
 
 /// Whether a hickory error means the server replied with something
@@ -1006,6 +1051,12 @@ mod tests {
         /// Unsigned TSIG with BADKEY, what a server sends for a key it
         /// does not know (RFC 8945 section 5.2.2).
         UnknownKey,
+        /// No TSIG record at all: what a router or provider that answers
+        /// DNS in the node's place sends, typically NOTIMP.
+        Missing,
+        /// An EDNS OPT record and no TSIG record: the same, from a
+        /// middlebox that speaks EDNS.
+        OptOnly,
     }
 
     fn response_with(request: &[u8], rcode: ResponseCode, tsig: ReplyTsig) -> Vec<u8> {
@@ -1019,6 +1070,14 @@ mod tests {
         for q in &req.queries {
             resp.add_query(q.clone());
         }
+        match tsig {
+            ReplyTsig::Missing => return resp.to_vec().unwrap(),
+            ReplyTsig::OptOnly => {
+                resp.set_edns(hickory_proto::op::Edns::new());
+                return resp.to_vec().unwrap();
+            }
+            ReplyTsig::Signed(_) | ReplyTsig::UnknownKey => {}
+        }
         let unsigned = resp.to_vec().unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1031,6 +1090,7 @@ mod tests {
             ReplyTsig::UnknownKey => {
                 TSigResponseContext::unknown_key(req.id, now, signer.signer_name().clone())
             }
+            ReplyTsig::Missing | ReplyTsig::OptOnly => unreachable!("returned above"),
         };
         let tsig = context.sign(&unsigned).unwrap();
         resp.set_signature(tsig);
@@ -1043,6 +1103,15 @@ mod tests {
         listener: TcpListener,
         rcode: ResponseCode,
     ) -> std::thread::JoinHandle<Vec<u8>> {
+        answer_one_tcp_with(listener, rcode, ReplyTsig::Signed(None))
+    }
+
+    /// Answer one DNS-over-TCP request with `rcode`, signed as `tsig` says.
+    fn answer_one_tcp_with(
+        listener: TcpListener,
+        rcode: ResponseCode,
+        tsig: ReplyTsig,
+    ) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             conn.set_read_timeout(Some(Duration::from_secs(10)))
@@ -1051,7 +1120,7 @@ mod tests {
             conn.read_exact(&mut len).unwrap();
             let mut request = vec![0u8; u16::from_be_bytes(len) as usize];
             conn.read_exact(&mut request).unwrap();
-            let response = signed_response(&request, rcode);
+            let response = response_with(&request, rcode, tsig);
             let len = u16::try_from(response.len()).expect("response fits a TCP frame");
             conn.write_all(&len.to_be_bytes()).unwrap();
             conn.write_all(&response).unwrap();
@@ -1232,6 +1301,57 @@ mod tests {
             "silence must be reported as UpdateNoResponse: {err:?}"
         );
         drop((silent_udp, tcp));
+    }
+
+    /// Something on the path answered UDP in the node's place, with no
+    /// signature. TCP may get past it, so it is tried, and a signed answer
+    /// there is the node's.
+    #[tokio::test]
+    async fn an_unsigned_udp_reply_is_retried_over_tcp() {
+        let (udp, tcp) = bind_udp_and_tcp();
+        let server = udp.local_addr().unwrap();
+        let udp_server = answer_one_udp_with(udp, ResponseCode::NotImp, ReplyTsig::Missing);
+        let tcp_server = answer_one_tcp(tcp, ResponseCode::NoError);
+
+        let got = writer_for(server)
+            .publish_txt_record("alice.example.com", "value", 60)
+            .await;
+        udp_server.join().unwrap();
+        // Checked before joining TCP: if TCP is never tried, its server
+        // thread waits for a connection that never comes.
+        assert!(
+            matches!(got, Ok(true)),
+            "TCP's signed answer decides: {got:?}"
+        );
+        tcp_server.join().unwrap();
+    }
+
+    /// An answer with no signature on both transports did not come from
+    /// the node. It is its own error, never a refused login key, so the
+    /// write gate does not read it as another computer taking over.
+    #[tokio::test]
+    async fn an_unsigned_reply_on_both_transports_is_update_unsigned() {
+        for tsig in [ReplyTsig::Missing, ReplyTsig::OptOnly] {
+            let (udp, tcp) = bind_udp_and_tcp();
+            let server = udp.local_addr().unwrap();
+            let udp_server = answer_one_udp_with(udp, ResponseCode::NotImp, tsig);
+            let tcp_server = answer_one_tcp_with(tcp, ResponseCode::NotImp, tsig);
+
+            let err = writer_for(server)
+                .publish_txt_record("alice.example.com", "value", 60)
+                .await
+                .expect_err("an unsigned answer is not a success");
+            udp_server.join().unwrap();
+            // Checked before joining TCP, for the reason given above.
+            match &err {
+                NetError::UpdateUnsigned { detail, .. } => {
+                    assert!(detail.contains("UDP"), "{tsig:?}: {detail}");
+                    assert!(detail.contains("TCP"), "{tsig:?}: {detail}");
+                }
+                other => panic!("{tsig:?}: expected UpdateUnsigned, got {other:?}"),
+            }
+            tcp_server.join().unwrap();
+        }
     }
 
     #[tokio::test]
