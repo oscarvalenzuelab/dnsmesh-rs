@@ -479,19 +479,19 @@ enum Exchange {
     BadReply(String),
 }
 
-/// Whether an unusable reply carried no TSIG record at all. A node signs
-/// every answer to a signed UPDATE, its refusals included (an unknown key
-/// still gets an unsigned TSIG record with BADKEY), so a reply with none
-/// came from something else on the path. hickory reports this only as
+/// Whether an unusable reply had no TSIG record where one belongs. A node
+/// puts a TSIG record last on every answer to a signed UPDATE, its
+/// refusals included (an unknown key still gets one, unsigned, with
+/// BADKEY), so a reply without one came from something else on the path. hickory reports this only as
 /// text: the first message is a reply with no additional records, the
 /// second a reply whose last additional record is not a TSIG, such as a
 /// bare EDNS OPT. Both are pinned by tests against real replies, so a
 /// rewording in hickory fails a test instead of passing silently.
 ///
-/// The second message also covers a reply with a TSIG that is not last.
-/// RFC 8945 puts TSIG last, the node's DNS library always does, and such a
-/// reply failed verification before this check existed too; it is the
-/// one case that reads as "no TSIG" while one is present.
+/// The second message also covers a reply with a TSIG that is not last,
+/// which this treats as having none. RFC 8945 puts TSIG last and the
+/// node's DNS library always does, so such a reply is malformed and not
+/// the node's; it failed verification before this check existed too.
 fn is_unsigned_reply(detail: &str) -> bool {
     detail.contains("missing tsig from response that must be authenticated")
         || detail.contains("TSIG signature record not found")
@@ -1366,6 +1366,33 @@ mod tests {
             }
             tcp_server.join().unwrap();
         }
+    }
+
+    /// UDP's answer has no TSIG record and TCP stays silent. Only a
+    /// recognised unsigned UDP answer gives `UpdateUnsigned` here: UDP
+    /// silence would give `UpdateNoResponse`.
+    #[tokio::test]
+    async fn an_unsigned_udp_reply_then_silent_tcp_is_update_unsigned() {
+        let (udp, silent_tcp) = bind_udp_and_tcp();
+        let server = udp.local_addr().unwrap();
+        let udp_server = answer_one_udp_with(udp, ResponseCode::NotImp, ReplyTsig::OptOnly);
+
+        let err = writer_for(server)
+            .publish_txt_record("alice.example.com", "value", 60)
+            .await
+            .expect_err("an unsigned answer is not a success");
+        udp_server.join().unwrap();
+        match &err {
+            NetError::UpdateUnsigned { detail, .. } => {
+                let (udp_leg, _) = detail.split_once("; TCP: ").expect(detail);
+                assert!(
+                    udp_leg.contains("TSIG signature record not found"),
+                    "{detail}"
+                );
+            }
+            other => panic!("expected UpdateUnsigned, got {other:?}"),
+        }
+        drop(silent_tcp);
     }
 
     /// UDP silent, and TCP's answer has no TSIG record: still not the

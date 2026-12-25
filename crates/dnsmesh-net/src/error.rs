@@ -54,7 +54,8 @@ pub enum NetError {
         server: String,
         detail: String,
     },
-    /// At least one reply to a DNS UPDATE carried no TSIG record, and no
+    /// At least one reply to a DNS UPDATE had no TSIG record where one
+    /// belongs (none at all, or not last as RFC 8945 requires), and no
     /// transport brought back a verdict from the node. A node puts a TSIG
     /// record on every answer to a signed update, its refusals included
     /// (an unknown key gets an unsigned one with BADKEY), so an answer
