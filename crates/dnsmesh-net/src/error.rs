@@ -54,15 +54,18 @@ pub enum NetError {
         server: String,
         detail: String,
     },
-    /// The reply to a DNS UPDATE carried no signature at all, over every
-    /// transport tried. A node signs every answer to a signed update, its
-    /// refusals included, so an answer with no TSIG record did not come
-    /// from the node: something on the network path, such as a router or
-    /// an internet provider, answered in its place. This says nothing
-    /// about the login key and must not be read as another computer
-    /// taking over; that is [`NetError::UpdateUnauthorized`].
+    /// At least one reply to a DNS UPDATE carried no TSIG record, and no
+    /// transport brought back a verdict from the node. A node puts a TSIG
+    /// record on every answer to a signed update, its refusals included
+    /// (an unknown key gets an unsigned one with BADKEY), so an answer
+    /// without one did not come from the node: something on the network
+    /// path, such as a router or an internet provider, answered in its
+    /// place. `detail` says what happened on each transport, which may be
+    /// such an answer on one and silence on the other. This says nothing
+    /// about the login key and must not be read as another computer taking
+    /// over; that is [`NetError::UpdateUnauthorized`].
     #[error(
-        "{server} answered the update for {name} with no signature ({detail}); \
+        "{server} answered the update for {name} without a TSIG record ({detail}); \
          something on the network, such as a router or internet provider, is \
          probably answering DNS in the node's place"
     )]

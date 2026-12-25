@@ -27,9 +27,9 @@
 //!   that is not NOERROR is [`NetError::UpdateRejected`]. A reply that
 //!   cannot be verified with our key is [`NetError::UpdateUnauthorized`]:
 //!   most likely the node refused the login key itself. A reply with no
-//!   signature at all did not come from the node; UDP is then retried
-//!   over TCP, and if nothing signed comes back the error is
-//!   [`NetError::UpdateUnsigned`]. No usable reply on either transport
+//!   TSIG record did not come from the node; UDP is then retried over TCP,
+//!   and if TCP brings no verdict either (another such reply, or silence)
+//!   the error is [`NetError::UpdateUnsigned`]. No usable reply on either transport
 //!   (silence, a refused connect, a stream closed or reset) is
 //!   [`NetError::UpdateNoResponse`], naming what happened on each. An
 //!   owner name outside the zone is an error naming the zone, since
@@ -487,6 +487,11 @@ enum Exchange {
 /// second a reply whose last additional record is not a TSIG, such as a
 /// bare EDNS OPT. Both are pinned by tests against real replies, so a
 /// rewording in hickory fails a test instead of passing silently.
+///
+/// The second message also covers a reply with a TSIG that is not last.
+/// RFC 8945 puts TSIG last, the node's DNS library always does, and such a
+/// reply failed verification before this check existed too; it is the
+/// one case that reads as "no TSIG" while one is present.
 fn is_unsigned_reply(detail: &str) -> bool {
     detail.contains("missing tsig from response that must be authenticated")
         || detail.contains("TSIG signature record not found")
@@ -1345,13 +1350,45 @@ mod tests {
             // Checked before joining TCP, for the reason given above.
             match &err {
                 NetError::UpdateUnsigned { detail, .. } => {
-                    assert!(detail.contains("UDP"), "{tsig:?}: {detail}");
-                    assert!(detail.contains("TCP"), "{tsig:?}: {detail}");
+                    // Both legs name the missing TSIG, so TCP's own reply was
+                    // recognised, not just UDP's carried forward.
+                    let (udp_leg, tcp_leg) = detail.split_once("; TCP: ").expect(detail);
+                    assert!(
+                        udp_leg.to_lowercase().contains("tsig"),
+                        "{tsig:?}: {detail}"
+                    );
+                    assert!(
+                        tcp_leg.to_lowercase().contains("tsig"),
+                        "{tsig:?}: {detail}"
+                    );
                 }
                 other => panic!("{tsig:?}: expected UpdateUnsigned, got {other:?}"),
             }
             tcp_server.join().unwrap();
         }
+    }
+
+    /// UDP silent, and TCP's answer has no TSIG record: still not the
+    /// node, so the same error, reached by TCP alone.
+    #[tokio::test]
+    async fn an_unsigned_tcp_reply_after_silent_udp_is_update_unsigned() {
+        let (silent_udp, tcp) = bind_udp_and_tcp();
+        let server = silent_udp.local_addr().unwrap();
+        let tcp_server = answer_one_tcp_with(tcp, ResponseCode::NotImp, ReplyTsig::Missing);
+
+        let err = writer_for(server)
+            .publish_txt_record("alice.example.com", "value", 60)
+            .await
+            .expect_err("an unsigned answer is not a success");
+        match &err {
+            NetError::UpdateUnsigned { detail, .. } => {
+                let (_, tcp_leg) = detail.split_once("; TCP: ").expect(detail);
+                assert!(tcp_leg.contains("missing tsig"), "{detail}");
+            }
+            other => panic!("expected UpdateUnsigned, got {other:?}"),
+        }
+        tcp_server.join().unwrap();
+        drop(silent_udp);
     }
 
     #[tokio::test]
