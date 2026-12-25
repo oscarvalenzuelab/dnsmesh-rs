@@ -63,9 +63,14 @@ impl DnsRecordWriter for PacedWriter {
                 // A writer for several servers answers `false` when too few
                 // of them took the record, also if that was a timeout.
                 Ok(false) => tracing::debug!(name, "write not taken, trying again"),
-                // Another try cannot help: the login key was refused, or
-                // this computer is not the one in use. Say so at once.
-                Err(e @ (NetError::UpdateUnauthorized { .. } | NetError::NotInUseHere { .. })) => {
+                // Another try cannot help: the login key was refused, this
+                // computer is not the one in use, or something on the
+                // network answers in the node's place. Say so at once.
+                Err(
+                    e @ (NetError::UpdateUnauthorized { .. }
+                    | NetError::NotInUseHere { .. }
+                    | NetError::UpdateUnsigned { .. }),
+                ) => {
                     return Err(e);
                 }
                 Err(e) => tracing::debug!(name, error = %e, "write failed, trying again"),
@@ -161,13 +166,18 @@ mod tests {
     /// answer at once, not a later local refusal after two waits.
     #[tokio::test(start_paused = true)]
     async fn a_refused_login_or_a_closed_gate_is_not_retried() {
-        let cases: [fn() -> NetError; 2] = [
+        let cases: [fn() -> NetError; 3] = [
             || NetError::UpdateUnauthorized {
                 name: "n".into(),
                 server: "s".into(),
                 detail: "unusable reply over UDP".into(),
             },
             || NetError::NotInUseHere { name: "n".into() },
+            || NetError::UpdateUnsigned {
+                name: "n".into(),
+                server: "s".into(),
+                detail: "UDP: missing tsig; TCP: missing tsig".into(),
+            },
         ];
         for err in cases {
             let node = Arc::new(Refuses {

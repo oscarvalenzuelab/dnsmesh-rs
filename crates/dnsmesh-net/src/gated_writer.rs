@@ -162,6 +162,24 @@ mod tests {
         assert!(fake.calls.lock().is_empty(), "nothing may reach the node");
     }
 
+    /// An answer with no signature came from something on the network,
+    /// not from the node, so it says nothing about who holds the account.
+    #[tokio::test]
+    async fn an_unsigned_answer_keeps_the_flag() {
+        let (fake, w) = gated(true);
+        fake.answers.lock().push_back(Err(NetError::UpdateUnsigned {
+            name: "prekeys.x".into(),
+            server: "203.0.113.1:53".into(),
+            detail: "UDP: missing tsig; TCP: missing tsig".into(),
+        }));
+        let e = w.publish_txt_record("n", "v", 60).await.unwrap_err();
+        assert!(matches!(e, NetError::UpdateUnsigned { .. }), "got {e:?}");
+        assert!(w.in_use_flag().load(Ordering::SeqCst));
+        fake.answers.lock().push_back(Ok(true));
+        assert!(w.delete_txt_record("n", None).await.unwrap());
+        assert_eq!(*fake.calls.lock(), vec!["publish", "delete"]);
+    }
+
     #[tokio::test]
     async fn login_refusal_flips_the_flag() {
         let (fake, w) = gated(true);

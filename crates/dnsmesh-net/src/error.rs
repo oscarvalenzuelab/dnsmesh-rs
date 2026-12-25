@@ -54,6 +54,27 @@ pub enum NetError {
         server: String,
         detail: String,
     },
+    /// At least one reply to a DNS UPDATE had no TSIG record where one
+    /// belongs (none at all, or not last as RFC 8945 requires), and no
+    /// transport brought back a verdict from the node. A node puts a TSIG
+    /// record on every answer to a signed update, its refusals included
+    /// (an unknown key gets an unsigned one with BADKEY), so an answer
+    /// without one did not come from the node: something on the network
+    /// path, such as a router or an internet provider, answered in its
+    /// place. `detail` says what happened on each transport, which may be
+    /// such an answer on one and silence on the other. This says nothing
+    /// about the login key and must not be read as another computer taking
+    /// over; that is [`NetError::UpdateUnauthorized`].
+    #[error(
+        "{server} answered the update for {name} without a TSIG record ({detail}); \
+         something on the network, such as a router or internet provider, is \
+         probably answering DNS in the node's place"
+    )]
+    UpdateUnsigned {
+        name: String,
+        server: String,
+        detail: String,
+    },
     /// A write was not sent because this computer is not the one in use for
     /// the account. See [`crate::GatedWriter`].
     #[error(
