@@ -299,7 +299,10 @@ mod tests {
             Quorum::All,
         );
         let got = writer.publish_txt_record("n.example.com", "v", 60).await;
-        assert!(matches!(got, Err(NetError::UpdateUnsigned { .. })), "got {got:?}");
+        assert!(
+            matches!(got, Err(NetError::UpdateUnsigned { .. })),
+            "got {got:?}"
+        );
         let writer = FanoutWriter::new(
             vec![Arc::new(UnsignedWriter), Arc::new(RefusedKeyWriter)],
             Quorum::All,

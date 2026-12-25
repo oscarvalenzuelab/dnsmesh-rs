@@ -284,7 +284,12 @@ impl DnsUpdateWriter {
             // No signature at all: not the node's answer, so something on
             // the path answered UDP in its place. TCP may get past it.
             UdpOutcome::BadReply(e) if is_unsigned_reply(&e) => {
-                tracing::warn!("DNS UPDATE UDP for {}/{} came back unsigned: {}", op, name, e);
+                tracing::warn!(
+                    "DNS UPDATE UDP for {}/{} came back unsigned: {}",
+                    op,
+                    name,
+                    e
+                );
                 udp_unsigned = true;
                 format!("UDP: {e}")
             }
@@ -1033,15 +1038,6 @@ mod tests {
         DnsUpdateWriter::new(config).unwrap()
     }
 
-    /// Verify the request's TSIG with the shared test key and build a
-    /// response carrying `rcode`, signed the way a real server signs it
-    /// (RFC 8945 section 5.3: the request MAC is folded into the response
-    /// MAC). The writer verifies response signatures, so an unsigned reply
-    /// would never reach the RCODE check.
-    fn signed_response(request: &[u8], rcode: ResponseCode) -> Vec<u8> {
-        response_with(request, rcode, ReplyTsig::Signed(None))
-    }
-
     /// How the fake server attaches TSIG to its reply.
     #[derive(Clone, Copy, Debug)]
     enum ReplyTsig {
@@ -1059,6 +1055,10 @@ mod tests {
         OptOnly,
     }
 
+    /// Verify the request's TSIG with the shared test key and build a
+    /// response carrying `rcode`, with TSIG as `tsig` says. A signed one is
+    /// signed the way a real server signs it (RFC 8945 section 5.3: the
+    /// request MAC is folded into the response MAC).
     fn response_with(request: &[u8], rcode: ResponseCode, tsig: ReplyTsig) -> Vec<u8> {
         let signer = test_key().to_signer(DEFAULT_FUDGE_SECS).unwrap();
         let (request_mac, _, _) = signer
